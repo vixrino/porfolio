@@ -30,7 +30,7 @@
     ['spoken', 'french (native) · english C1'],
   ];
 
-  const RESUME_URL = 'Lucas_Teyssier_CV_sans_tel.pdf';
+  const RESUME_URL = 'https://drive.google.com/file/d/19SQQZMWSpm4dyWVv0-J0erS0qMxDHGaV/view?usp=sharing';
 
   const LINKS = [
     ['github',   'vixrino',               'https://github.com/vixrino'],
