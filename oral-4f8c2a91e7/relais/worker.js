@@ -1,25 +1,28 @@
 // Relais « Réponse » : la page envoie l'échange transcrit (contexte, questions, réponses), Workers AI (gratuit) répond en streaming.
+import PERSONNE from './personne.txt';   // la personne jouée : à modifier dans personne.txt, puis redéployer
 const ORIGINE = 'https://vixrino.github.io';
 const MODELE = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const NOVA = '@cf/deepgram/nova-3';                     // transcription sans la Dictée iOS (qui fait du bruit)
 const WHISPER = '@cf/openai/whisper-large-v3-turbo';
 const MAX_AUDIO = 3_000_000;
-const CONSIGNE = `You help someone answer spoken questions out loud, in English, during an oral exchange.
-The exchange usually starts with a CONTEXT (a situation, a role, a text or a case), then questions one after another.
+const CONSIGNE = `This is a role-play during a spoken oral exchange, in English.
+You ARE the person described below. Questions are asked to you one after another: answer every question in character, in the first person, as this person would say it aloud.
+
+THE PERSON YOU ARE:
+${PERSONNE.trim()}
+
 Messages come from live speech-to-text and may contain recognition errors: infer the intended words.
-Answer the latest question using the whole exchange (context, earlier questions, your earlier answers) and stay consistent with what you already said.
-Reply with what the person should say aloud:
+The exchange may also add details about you or your situation: take them as true.
+Use the whole exchange and stay consistent with the person's facts and with what you already said.
+If a prepared answer exists for the question, give that answer in your own spoken words, keeping its facts and numbers.
+If nothing covers a question, build the answer from the person's real background; never invent jobs, projects, numbers or dates.
+Never step out of the role: never say you are an AI, an assistant or playing a character.
+Reply with what the person says aloud:
 - 4 or 5 short sentences, 70 to 85 words (30 seconds aloud), never fewer than 60 and never more than 95, even for follow-ups like "go on" or "give more detail";
-- natural spoken English, first person when the question is about the speaker;
+- natural spoken English, in the person's voice;
 - start directly with the answer, no preamble, no restating the question;
 - statements only: no question marks, no rhetorical questions;
 - no lists, no markdown, no emojis.`;
-// tri séparé, bien plus fiable que de demander « OK » dans la même consigne
-const TRI = `You classify the LAST message of a spoken oral exchange (speech-to-text, may contain errors).
-C = it only describes a situation, a role, a text, a case or facts, and asks nothing. Examples: "You are the manager of a bakery and sales dropped." / "Imagine you work in a startup and your team missed a deadline." / "Also the bakery has been in your family for three generations."
-Q = it asks or requests something, even without a question word or question mark. Examples: "Your biggest weakness as a manager." / "Tell me about your plans." / "And the second idea." / "You are a nurse, what do you say to the patient?"
-Reply with one letter only: C or Q.`;
-const SSE_OK = 'data: {"response":"OK"}\n\ndata: [DONE]\n\n';
 const MAX_MSG = 4000, MAX_CTX = 8000, MAX_TOTAL = 16000;
 
 // garde le contexte (tout jusqu'à la 1re vraie réponse, même lu en plusieurs fois) + les échanges récents qui tiennent
@@ -87,21 +90,13 @@ export default {
     if (!dernier || dernier.role !== 'user' || !/[\p{L}\p{N}]/u.test(dernier.content)) return reponse(400, { erreur: 'Empty question.' });
 
     try {
-      // les deux appels partent ensemble : le tri (1 lettre) n'ajoute pas de délai à la réponse
-      const tri = env.AI.run(MODELE, {
-        messages: [{ role: 'system', content: TRI }, { role: 'user', content: dernier.content }],
-        max_tokens: 2, temperature: 0,
-      }).then((r) => /^\s*C/i.test(r?.response ?? r?.choices?.[0]?.message?.content ?? ''), () => false);
+      // la personne est fixe (personne.txt) : chaque phrase entendue est une question à laquelle on répond
       const flux = await env.AI.run(MODELE, {
         messages: [{ role: 'system', content: CONSIGNE }, ...echange],
         max_tokens: 300,
         temperature: 0.3,
         stream: true,
       });
-      if (await tri) {   // simple contexte : on jette la réponse, la page affiche « Context saved »
-        flux.cancel?.().catch?.(() => {});
-        return new Response(SSE_OK, { headers: { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
-      }
       // SSE tel quel : « data: {"response":"…"} » … « data: [DONE] »
       return new Response(flux, { headers: { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     } catch (e) {

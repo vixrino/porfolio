@@ -56,13 +56,6 @@
     border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .85rem;
     min-height: 44px; touch-action: manipulation;
   }
-  #ask {
-    background: transparent; color: var(--answer-txt); border: 2px solid var(--answer);
-    border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .9rem; font-weight: 600;
-    min-height: 48px; touch-action: manipulation;
-  }
-  #ask:active { transform: scale(.96); }
-  #ask.on { background: var(--answer); color: #fff; }
   #text.answer { color: var(--answer-txt); }
   #status { color: var(--muted); font-size: .8rem; text-align: center; min-height: 1.2em; }
   #status.err { color: var(--accent); }
@@ -83,7 +76,6 @@
       <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
     </button>
     <button id="clear">Clear</button>
-    <button id="ask" aria-label="Change mode">Answer</button>
     <div id="status"></div>
   </div>
 </main>
@@ -98,14 +90,12 @@
   let answer = '', answering = false, ctrl = null;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
   const AUTO_MS = 1800;
-  let v2 = false, autoTimer = null;   // v2 = mains libres (Answer ou Repeat)
+  const v2 = true;   // mains libres : le micro reste ouvert, chaque question reçoit sa réponse
   // Repeat : on affiche la phrase à répéter, on ignore ma répétition, la phrase suivante la remplace
-  let rep = false, target = '', liveNew = '';
+  const rep = false; let target = '', liveNew = '';   // (ancien mode Repeat, plus utilisé)
   // mémoire de l'échange : contexte, questions, réponses (remise à zéro par Clear)
   let history = [], conv = 0, pending = null, lastAsk = null;
   const MERGE_MS = 8000;   // suite d'une question coupée par une pause : fusion si elle arrive vite
-  let mode = 'answer';
-  try { mode = localStorage.getItem('oral-mode') || 'answer'; } catch {}
 
 
   // V2 mains libres : le micro reste ouvert, on ignore ce qui ressemble à la réponse affichée (moi qui la lis)
@@ -185,8 +175,7 @@
     if (v2) {
       text.textContent = '';
       text.dataset.ph = listening ? 'Listening…'
-        : history.length ? 'Tap the mic to keep listening.'
-        : 'Answer mode: tap the mic — it listens to the context, then to the questions.';
+        : 'Tap the mic — it stays on and answers each question.';
       fit(true); return;
     }
     text.dataset.ph = 'Tap the mic and speak…';
@@ -477,25 +466,8 @@
   mic.onclick = () => (listening ? stop() : start());
 
   // Clear = nouveau contexte : on oublie tout l'échange
-  $('clear').onclick = () => { conv++; history = []; pending = null; lastAsk = null; clearText(); say(v2 && !rep ? 'New context' : ''); };
+  $('clear').onclick = () => { conv++; history = []; pending = null; lastAsk = null; clearText(); say('New interview'); };
 
-  const askBtn = $('ask');
-  // un seul bouton qui bascule entre les deux modes : Answer ↔ Repeat
-  const MODES = { answer: 'Answer', repeat: 'Repeat' };
-  function setMode(m) {
-    mode = MODES[m] ? m : 'answer';
-    v2 = mode !== 'live'; rep = mode === 'repeat';
-    askBtn.classList.toggle('on', v2);
-    askBtn.textContent = MODES[mode];
-    try { localStorage.setItem('oral-mode', mode); } catch {}
-  }
-  askBtn.onclick = () => {
-    setMode(mode === 'answer' ? 'repeat' : 'answer');
-    // on repart d'un écran vide dans le nouveau mode (l'échange Answer reste en mémoire jusqu'à Clear)
-    clearText();
-    if (!status.classList.contains('err')) say(listening ? 'Listening…' : '');
-  };
-  setMode(mode);
   render();
 </script>
 </body>
