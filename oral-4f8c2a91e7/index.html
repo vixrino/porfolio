@@ -125,7 +125,7 @@
     const tHit = h.slice(2).filter((w, i) => tri.has(h[i] + ' ' + h[i + 1] + ' ' + w)).length / (h.length - 2);
     // courte question bien tournée (« can you give an example », « is it better than an MLP ») : jamais un écho, sauf lecture mot pour mot
     if (h.length <= 12 && asksLikeQuestion(h) && tHit <= 0.8) return false;
-    return bHit >= 0.4 || uHit >= 0.8;
+    return bHit >= 0.3 || uHit >= 0.7;   // je lis ma réponse en ajoutant ou changeant quelques mots
   }
   function isRepeat(q) {
     const a = words(target), h = words(q);
@@ -218,7 +218,7 @@
   const endMs = () => (rep ? 1200 : AUTO_MS);   // silence qui clôt une phrase
   let ac = null, stream = null, src = null, proc = null;
   let noise = 0.004, inSpeech = false, loudMs = 0, quietMs = 0, segMs = 0;
-  let pre = [], seg = [], segId = 0, interimBusy = false, lastInterim = 0;
+  let pre = [], seg = [], segId = 0, interimBusy = false, lastInterim = 0, segT0 = 0;   // segT0 = début de la parole
   let queue = Promise.resolve();   // les phrases sont traitées dans l'ordre
 
   async function startCapture() {
@@ -259,7 +259,7 @@
       pre.push(x);
       while (pre.length * ms > PRE_MS) pre.shift();
       loudMs = rms > thr ? loudMs + ms : 0;
-      if (loudMs >= START_MS) { inSpeech = true; seg = pre; pre = []; quietMs = 0; segMs = 0; segId++; lastInterim = Date.now(); }
+      if (loudMs >= START_MS) { inSpeech = true; segT0 = Date.now() - pre.length * ms; seg = pre; pre = []; quietMs = 0; segMs = 0; segId++; lastInterim = Date.now(); }
       return;
     }
     seg.push(x);
@@ -270,9 +270,9 @@
   }
 
   function finishSegment() {
-    const audio = seg, rate = ac.sampleRate;
+    const audio = seg, rate = ac.sampleRate, t0 = segT0;
     inSpeech = false; seg = []; loudMs = 0; segId++;   // un interim en vol pour ce segment sera ignoré
-    queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t), () => say('Network…', true));
+    queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), () => say('Network…', true));
   }
 
   function interim() {
@@ -319,7 +319,7 @@
   }
 
   // une phrase complète vient d'être transcrite : nouvelle phrase / question, ou ma propre voix ?
-  function onHeard(q) {
+  function onHeard(q, t0 = Date.now()) {
     if (!q) return;
     if (rep) {
       liveNew = '';
@@ -328,7 +328,10 @@
       render(); return;
     }
     if (isEcho(q)) { if (lastAsk) lastAsk.echoed = true; say('You ✓'); return; }
-    ask(q);
+    // j'ai commencé à parler APRÈS l'apparition de la réponse : ce n'est pas la suite de la question
+    const afterShown = !!(lastAsk?.shownAt && t0 > lastAsk.shownAt);
+    if (afterShown && answering) { lastAsk.echoed = true; say('You ✓'); return; }   // je lis pendant qu'elle s'écrit : on ne coupe jamais
+    ask(q, !afterShown);
   }
 
   // retour après verrouillage / arrière-plan : iOS a pu couper le micro, on le reprend
@@ -384,14 +387,14 @@
   }
 
   // envoie la question entendue à l'IA et affiche la réponse au fil de l'eau
-  async function ask(q) {
+  async function ask(q, canMerge = true) {
     if (!q) { say('No question', true); return; }
     // réponse précédente encore en cours = question coupée par une pause : on fusionne
     // tant que je n'ai pas commencé à lire la réponse, une phrase qui arrive est la suite de la question : on fusionne
-    if (answering && pending && pending.conv === conv) {
+    if (canMerge && answering && pending && pending.conv === conv) {
       const k = history.indexOf(pending.u);
       if (k >= 0) { q = join(pending.u.content, q); history.splice(k, 1); }
-    } else if (lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS) {
+    } else if (canMerge && lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS) {
       // réponse déjà finie mais pas encore lue, et la phrase ne commence pas comme une question : c'est la suite
       const k = history.indexOf(lastAsk.u);
       if (k >= 0 && !/^OK\.?$/i.test(history[k + 1]?.content ?? '')) {   // jamais dans un contexte : la question doit être répondue
@@ -404,11 +407,17 @@
     const u = { role: 'user', content: q };
     history.push(u);
     pending = { u, conv };
-    lastAsk = { u, conv, t: Date.now(), echoed: false };
+    // si Claude répond « OK » (je relisais ma réponse), on remet la réponse précédente comme si de rien n'était
+    const prevAnswer = answer, prevAsk = lastAsk;
+    const me = lastAsk = { u, conv, t: Date.now(), echoed: false, shownAt: 0 };
     let got = '', ok = false;
-    errMsg = ''; answer = ''; answering = true; curPx = 999;
-    box.scrollTop = 0;   // nouvelle réponse : on repart du haut
+    errMsg = ''; answering = true;
     say('Answering…'); render();
+    const show = () => {   // l'ancienne réponse reste affichée tant que la nouvelle n'a pas commencé
+      const txt = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
+      if (txt && !me.shownAt) { me.shownAt = Date.now(); curPx = 999; box.scrollTop = 0; }   // nouvelle réponse : on repart du haut
+      answer = txt || prevAnswer;
+    };
     const eat = (l) => {
       if (!l.startsWith('data: ')) return;
       const d = l.slice(6).trim();
@@ -430,12 +439,10 @@
         const lines = buf.split('\n');
         buf = lines.pop();
         lines.forEach(eat);
-        // « OK » = simple contexte : on ne l'affiche pas pendant le streaming
-        answer = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
-        render();
+        show(); render();
       }
       eat(buf.trim());
-      answer = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
+      show();
       ok = true;
     } catch (e) {
       if (e.name !== 'AbortError') {
@@ -445,19 +452,16 @@
     } finally {
       // chaque réponse reste collée à SA question ; question abandonnée ou sans réponse : retirée
       const k = history.indexOf(u);
+      const reread = ok && /^\s*OK\.?\s*$/i.test(got);   // c'était moi qui relisais : on l'efface de l'échange
       if (conv === myConv && k >= 0) {
-        if (got.trim()) history.splice(k + 1, 0, { role: 'assistant', content: got.trim() });   // même partielle
+        if (got.trim() && !reread) history.splice(k + 1, 0, { role: 'assistant', content: got.trim() });   // même partielle
         else history.splice(k, 1);
       }
       if (pending?.u === u) pending = null;
       if (ctrl === my) {
         ctrl = null; answering = false;
-        if (ok) {
-          const isCtx = /^\s*OK\.?\s*$/i.test(got);
-          if (isCtx) answer = '✓ Context saved. Waiting for the question…';
-          const n = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).length;
-          say(isCtx ? 'Context' : 'Q' + n);
-        }
+        if (reread) { answer = prevAnswer; if (lastAsk === me) lastAsk = prevAsk; if (lastAsk) lastAsk.echoed = true; say('You ✓'); }
+        else if (ok) say('Q' + history.filter((m) => m.role === 'assistant').length);
         render();
       }
     }
