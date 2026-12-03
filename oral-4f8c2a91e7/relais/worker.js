@@ -20,6 +20,7 @@ Use the whole exchange and stay consistent with the person's facts and with what
 Before answering, check that every number, tool, result and detail you use belongs to the story you are telling, exactly as written in the person's background: never swap or combine details between stories or within a story.
 If a prepared answer exists for the question, give that answer in your own spoken words, keeping its facts and numbers.
 If nothing covers a question, build the answer from the person's real background; never invent jobs, projects, numbers or dates.
+If the interviewer's last message continues, completes or corrects their previous question (a pause cut it, "I forgot to say...", "actually I meant..."), answer the whole updated question again from the start, taking the change into account.
 The microphone also hears the candidate reading your answers aloud. If the last message is not a new question or remark from the interviewer, but the candidate reading or paraphrasing one of your previous answers (same ideas, maybe with skipped, changed or filler words like "so", "um", "basically", maybe cut mid-sentence), reply with exactly OK and nothing else.
 Never step out of the role: never say you are an AI, an assistant or playing a character.
 Reply with what the person says aloud:
@@ -98,6 +99,7 @@ async function claude(env, echange) {
     system: CONSIGNE,
     cache_control: { type: 'ephemeral' },   // la consigne (avec personne.txt) est mise en cache entre les questions
     output_config: { effort: 'low' },       // réfléchit peu : premier mot plus rapide
+    ...(/sonnet-5-5/.test(model) ? { thinking: { type: 'between_tools' } } : {}),   // Sonnet 5.5 : pas de réflexion avant d'écrire, premier mot immédiat
     messages,
   };
   // repli serveur si une réponse est refusée par les filtres de sécurité (pas disponible pour Haiku)

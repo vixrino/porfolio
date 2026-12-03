@@ -88,15 +88,15 @@
   let listening = false;
   let wakeLock = null, curPx = 999, errMsg = '';
   const RELAIS = 'https://oral-reponse.dictees-d9709349.workers.dev';
-  let answer = '', answering = false, ctrl = null;   // réponse IA affichée à la place de la question
+  let answer = '', answering = false;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
   const AUTO_MS = 2300;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
   const v2 = true;   // mains libres : le micro reste ouvert, chaque question reçoit sa réponse
   // Repeat : on affiche la phrase à répéter, on ignore ma répétition, la phrase suivante la remplace
   const rep = false; let target = '', liveNew = '';   // (ancien mode Repeat, plus utilisé)
   // mémoire de l'échange : contexte, questions, réponses (remise à zéro par Clear)
-  let history = [], conv = 0, pending = null, lastAsk = null;
-  const MERGE_MS = 12000;   // suite d'une question coupée par une pause : fusion si elle arrive vite
+  // history = paires question/réponse terminées ; reqs = requêtes en vol ; active = celle dont la réponse est affichée
+  let history = [], conv = 0, reqs = new Set(), active = null;
 
 
   // V2 mains libres : le micro reste ouvert, on ignore ce qui ressemble à la réponse affichée (moi qui la lis)
@@ -327,11 +327,8 @@
       else { target = q; say('New'); }
       render(); return;
     }
-    if (isEcho(q)) { if (lastAsk) lastAsk.echoed = true; say('You ✓'); return; }
-    // j'ai commencé à parler APRÈS l'apparition de la réponse : ce n'est pas la suite de la question
-    const afterShown = !!(lastAsk?.shownAt && t0 > lastAsk.shownAt);
-    if (afterShown && answering) { lastAsk.echoed = true; say('You ✓'); return; }   // je lis pendant qu'elle s'écrit : on ne coupe jamais
-    ask(q, !afterShown);
+    if (isEcho(q)) { say('You ✓'); return; }   // je lis la réponse
+    ask(q);   // sinon Claude tranche : vraie question / ajout / correction, ou moi qui relis (« OK »)
   }
 
   // retour après verrouillage / arrière-plan : iOS a pu couper le micro, on le reprend
@@ -347,8 +344,8 @@
 
   function clearText() {
     curPx = 999;
-    try { ctrl?.abort(); } catch {}
-    ctrl = null; answer = ''; answering = false; target = ''; liveNew = '';
+    for (const R of reqs) { R.dropped = true; try { R.ctrl.abort(); } catch {} }
+    reqs.clear(); active = null; answer = ''; answering = false; target = ''; liveNew = '';
     segId++;   // les transcriptions en cours sont ignorées
     render();
   }
@@ -386,48 +383,68 @@
     mic.disabled = true;
   }
 
-  // envoie la question entendue à l'IA et affiche la réponse au fil de l'eau
-  async function ask(q, canMerge = true) {
-    if (!q) { say('No question', true); return; }
-    // réponse précédente encore en cours = question coupée par une pause : on fusionne
-    // tant que je n'ai pas commencé à lire la réponse, une phrase qui arrive est la suite de la question : on fusionne
-    if (canMerge && answering && pending && pending.conv === conv) {
-      const k = history.indexOf(pending.u);
-      if (k >= 0) { q = join(pending.u.content, q); history.splice(k, 1); }
-    } else if (canMerge && lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS) {
-      // réponse déjà finie mais pas encore lue, et la phrase ne commence pas comme une question : c'est la suite
-      const k = history.indexOf(lastAsk.u);
-      if (k >= 0 && !/^OK\.?$/i.test(history[k + 1]?.content ?? '')) {   // jamais dans un contexte : la question doit être répondue
-        q = join(lastAsk.u.content, q);
-        history.splice(k, history[k + 1]?.role === 'assistant' ? 2 : 1);
+  // envoie ce qui a été entendu à l'IA. Rien n'est coupé d'avance : la réponse affichée reste à l'écran
+  // et continue de s'écrire jusqu'à ce que la nouvelle réponse commence vraiment.
+  //  - phrase ajoutée avant que la réponse ait commencé (question coupée par une pause) : fusionnée à la question
+  //  - ajout / correction pendant ou après la réponse : envoyé à la suite, avec la réponse déjà écrite
+  //  - moi qui relis ma réponse : Claude répond « OK », on l'ignore et la réponse en cours continue
+  const isOK = (t) => /^\s*OK\.?\s*$/i.test(t);
+  const maybeOK = (t) => /^\s*O?K?\.?\s*$/i.test(t);   // début de flux encore ambigu
+  const live = () => [...reqs].some((R) => !R.done);
+
+  function commit(R) {   // range la paire question/réponse dans l'échange, dans l'ordre d'arrivée
+    if (!R.shown || R.committed || R.dropped || R.conv !== conv || !R.got.trim() || isOK(R.got)) return;   // jamais affichée : rien à garder
+    R.committed = [R.u, { role: 'assistant', content: R.got.trim() }];
+    history.push(...R.committed);
+  }
+
+  function takeOver(R) {   // la nouvelle réponse commence : elle remplace l'affichage
+    if (active === R) return;
+    for (const O of reqs) {
+      if (O === R || O.t > R.t) continue;   // les plus anciennes s'arrêtent
+      if (O === R.replaces) {   // question fusionnée : l'ancienne version disparaît de l'échange
+        O.dropped = true;
+        if (O.committed) history = history.filter((m) => !O.committed.includes(m));
       }
+      try { O.ctrl.abort(); } catch {}
     }
-    try { ctrl?.abort(); } catch {}
-    const my = ctrl = new AbortController(), myConv = conv;
-    const u = { role: 'user', content: q };
-    history.push(u);
-    pending = { u, conv };
-    // si Claude répond « OK » (je relisais ma réponse), on remet la réponse précédente comme si de rien n'était
-    const prevAnswer = answer, prevAsk = lastAsk;
-    const me = lastAsk = { u, conv, t: Date.now(), echoed: false, shownAt: 0 };
-    let got = '', ok = false;
+    if (R.replaces?.committed) history = history.filter((m) => !R.replaces.committed.includes(m));
+    active = R; R.shown = true; curPx = 999; box.scrollTop = 0;   // nouvelle réponse : on repart du haut
+  }
+
+  async function ask(q) {
+    if (!q) return;
+    const prev = active && !active.done ? active : [...reqs].filter((R) => !R.done).pop() || null;
+    const R = { conv, got: '', ctrl: new AbortController(), t: performance.now(), done: false };
+    let msgs;
+    if (prev && !prev.got.trim()) {   // la réponse n'a pas commencé : c'est la suite de la question
+      R.u = { role: 'user', content: join(prev.u.content, q) }; R.replaces = prev;
+      msgs = [...history, R.u];
+    } else if (prev) {   // ajout ou correction pendant la réponse : Claude voit ce qu'il a déjà dit
+      R.u = { role: 'user', content: q };
+      msgs = [...history, prev.u, { role: 'assistant', content: prev.got.trim() }, R.u];
+    } else {
+      R.u = { role: 'user', content: q };
+      msgs = [...history, R.u];
+    }
+    reqs.add(R);
     errMsg = ''; answering = true;
     say('Answering…'); render();
-    const show = () => {   // l'ancienne réponse reste affichée tant que la nouvelle n'a pas commencé
-      const txt = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
-      if (txt && !me.shownAt) { me.shownAt = Date.now(); curPx = 999; box.scrollTop = 0; }   // nouvelle réponse : on repart du haut
-      answer = txt || prevAnswer;
-    };
     const eat = (l) => {
       if (!l.startsWith('data: ')) return;
       const d = l.slice(6).trim();
       if (d === '[DONE]') return;
-      try { const j = JSON.parse(d); got += j.response ?? j.choices?.[0]?.delta?.content ?? ''; } catch {}
+      try { const j = JSON.parse(d); R.got += j.response ?? j.choices?.[0]?.delta?.content ?? ''; } catch {}
     };
+    const show = () => {
+      if (!maybeOK(R.got)) takeOver(R);
+      if (active === R) { answer = R.got; render(); }
+    };
+    let ok = false;
     try {
       const r = await fetch(RELAIS, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messages: history }), signal: my.signal,
+        body: JSON.stringify({ messages: msgs }), signal: R.ctrl.signal,
       });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.erreur || 'HTTP ' + r.status); }
       const reader = r.body.getReader(), dec = new TextDecoder();
@@ -439,31 +456,22 @@
         const lines = buf.split('\n');
         buf = lines.pop();
         lines.forEach(eat);
-        show(); render();
+        show();
       }
       eat(buf.trim());
       show();
       ok = true;
     } catch (e) {
-      if (e.name !== 'AbortError') {
-        if (!got) answer = '⚠ ' + (e.message || 'Network unavailable');
-        say('Error', true);
-      }
+      if (e.name !== 'AbortError' && !active) { answer = '⚠ ' + (e.message || 'Network unavailable'); say('Error', true); }
     } finally {
-      // chaque réponse reste collée à SA question ; question abandonnée ou sans réponse : retirée
-      const k = history.indexOf(u);
-      const reread = ok && /^\s*OK\.?\s*$/i.test(got);   // c'était moi qui relisais : on l'efface de l'échange
-      if (conv === myConv && k >= 0) {
-        if (got.trim() && !reread) history.splice(k + 1, 0, { role: 'assistant', content: got.trim() });   // même partielle
-        else history.splice(k, 1);
+      R.done = true; reqs.delete(R);
+      commit(R);   // même partielle (coupée par une nouvelle réponse) : c'est ce qui était affiché
+      answering = live();
+      if (R.conv === conv && !status.classList.contains('err')) {
+        if (ok && isOK(R.got)) say(answering ? 'Answering…' : 'You ✓');   // je relisais : rien ne change
+        else if (!answering) say('Q' + history.filter((m) => m.role === 'assistant').length);
       }
-      if (pending?.u === u) pending = null;
-      if (ctrl === my) {
-        ctrl = null; answering = false;
-        if (reread) { answer = prevAnswer; if (lastAsk === me) lastAsk = prevAsk; if (lastAsk) lastAsk.echoed = true; say('You ✓'); }
-        else if (ok) say('Q' + history.filter((m) => m.role === 'assistant').length);
-        render();
-      }
+      render();
     }
   }
 
@@ -471,7 +479,7 @@
   mic.onclick = () => (listening ? stop() : start());
 
   // Clear = nouveau contexte : on oublie tout l'échange
-  $('clear').onclick = () => { conv++; history = []; pending = null; lastAsk = null; clearText(); say('New interview'); };
+  $('clear').onclick = () => { conv++; history = []; clearText(); say('New interview'); };
 
   render();
 </script>
