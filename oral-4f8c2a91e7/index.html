@@ -31,13 +31,14 @@
   }
   main { height: 100%; display: flex; flex-direction: column; gap: 12px; }
   #transcript {
-    flex: 1; min-height: 0; overflow: hidden;
+    flex: 1; min-height: 0;
+    overflow-y: auto; touch-action: pan-y; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;   /* réponse longue : on la fait défiler au doigt */
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 16px 20px; line-height: 1.2; font-weight: 600;
     white-space: pre-wrap; overflow-wrap: normal;
-    display: flex; align-items: center;
+    display: flex;
   }
-  #text { width: 100%; }
+  #text { width: 100%; margin: auto 0; }   /* centré s'il tient, sinon commence en haut */
   #text.tiny { overflow-wrap: anywhere; }
   #text:empty::before { content: attr(data-ph); color: var(--muted); font-weight: 500; }
   .interim { color: var(--muted); }
@@ -82,20 +83,20 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const box = $('transcript'), text = $('text'), status = $('status'), mic = $('mic');
-  const MIN_PX = 18;
+  const MIN_PX = 22;   // en dessous, on ne rétrécit plus : on fait défiler
   const committed = '', sessFinal = '', sessInterim = '';   // (ancien mode Live, plus utilisé par render)
   let listening = false;
   let wakeLock = null, curPx = 999, errMsg = '';
   const RELAIS = 'https://oral-reponse.dictees-d9709349.workers.dev';
   let answer = '', answering = false, ctrl = null;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
-  const AUTO_MS = 1800;
+  const AUTO_MS = 2300;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
   const v2 = true;   // mains libres : le micro reste ouvert, chaque question reçoit sa réponse
   // Repeat : on affiche la phrase à répéter, on ignore ma répétition, la phrase suivante la remplace
   const rep = false; let target = '', liveNew = '';   // (ancien mode Repeat, plus utilisé)
   // mémoire de l'échange : contexte, questions, réponses (remise à zéro par Clear)
   let history = [], conv = 0, pending = null, lastAsk = null;
-  const MERGE_MS = 8000;   // suite d'une question coupée par une pause : fusion si elle arrive vite
+  const MERGE_MS = 12000;   // suite d'une question coupée par une pause : fusion si elle arrive vite
 
 
   // V2 mains libres : le micro reste ouvert, on ignore ce qui ressemble à la réponse affichée (moi qui la lis)
@@ -386,12 +387,11 @@
   async function ask(q) {
     if (!q) { say('No question', true); return; }
     // réponse précédente encore en cours = question coupée par une pause : on fusionne
-    const looksNew = QSTART.has(words(q)[0]);   // « where did you… » = vraie nouvelle question
-    if (answering && pending && pending.conv === conv && !looksNew) {
+    // tant que je n'ai pas commencé à lire la réponse, une phrase qui arrive est la suite de la question : on fusionne
+    if (answering && pending && pending.conv === conv) {
       const k = history.indexOf(pending.u);
       if (k >= 0) { q = join(pending.u.content, q); history.splice(k, 1); }
-    } else if (lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS
-               && !looksNew) {
+    } else if (lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS) {
       // réponse déjà finie mais pas encore lue, et la phrase ne commence pas comme une question : c'est la suite
       const k = history.indexOf(lastAsk.u);
       if (k >= 0 && !/^OK\.?$/i.test(history[k + 1]?.content ?? '')) {   // jamais dans un contexte : la question doit être répondue
@@ -407,6 +407,7 @@
     lastAsk = { u, conv, t: Date.now(), echoed: false };
     let got = '', ok = false;
     errMsg = ''; answer = ''; answering = true; curPx = 999;
+    box.scrollTop = 0;   // nouvelle réponse : on repart du haut
     say('Answering…'); render();
     const eat = (l) => {
       if (!l.startsWith('data: ')) return;
