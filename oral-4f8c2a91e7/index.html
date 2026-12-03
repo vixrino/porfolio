@@ -31,13 +31,14 @@
   }
   main { height: 100%; display: flex; flex-direction: column; gap: 12px; }
   #transcript {
-    flex: 1; min-height: 0; overflow: hidden;
+    flex: 1; min-height: 0;
+    overflow-y: auto; touch-action: pan-y; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;   /* réponse longue : on la fait défiler au doigt */
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 16px 20px; line-height: 1.2; font-weight: 600;
     white-space: pre-wrap; overflow-wrap: normal;
-    display: flex; align-items: center;
+    display: flex;
   }
-  #text { width: 100%; }
+  #text { width: 100%; margin: auto 0; }   /* centré s'il tient, sinon commence en haut */
   #text.tiny { overflow-wrap: anywhere; }
   #text:empty::before { content: attr(data-ph); color: var(--muted); font-weight: 500; }
   .interim { color: var(--muted); }
@@ -82,20 +83,20 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const box = $('transcript'), text = $('text'), status = $('status'), mic = $('mic');
-  const MIN_PX = 18;
+  const MIN_PX = 22;   // en dessous, on ne rétrécit plus : on fait défiler
   const committed = '', sessFinal = '', sessInterim = '';   // (ancien mode Live, plus utilisé par render)
   let listening = false;
   let wakeLock = null, curPx = 999, errMsg = '';
   const RELAIS = 'https://oral-reponse.dictees-d9709349.workers.dev';
-  let answer = '', answering = false, ctrl = null;   // réponse IA affichée à la place de la question
+  let answer = '', answering = false;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
-  const AUTO_MS = 1800;
+  const AUTO_MS = 2300;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
   const v2 = true;   // mains libres : le micro reste ouvert, chaque question reçoit sa réponse
   // Repeat : on affiche la phrase à répéter, on ignore ma répétition, la phrase suivante la remplace
   const rep = false; let target = '', liveNew = '';   // (ancien mode Repeat, plus utilisé)
   // mémoire de l'échange : contexte, questions, réponses (remise à zéro par Clear)
-  let history = [], conv = 0, pending = null, lastAsk = null;
-  const MERGE_MS = 8000;   // suite d'une question coupée par une pause : fusion si elle arrive vite
+  // history = paires question/réponse terminées ; reqs = requêtes en vol ; active = celle dont la réponse est affichée
+  let history = [], conv = 0, reqs = new Set(), active = null;
 
 
   // V2 mains libres : le micro reste ouvert, on ignore ce qui ressemble à la réponse affichée (moi qui la lis)
@@ -124,7 +125,7 @@
     const tHit = h.slice(2).filter((w, i) => tri.has(h[i] + ' ' + h[i + 1] + ' ' + w)).length / (h.length - 2);
     // courte question bien tournée (« can you give an example », « is it better than an MLP ») : jamais un écho, sauf lecture mot pour mot
     if (h.length <= 12 && asksLikeQuestion(h) && tHit <= 0.8) return false;
-    return bHit >= 0.4 || uHit >= 0.8;
+    return bHit >= 0.3 || uHit >= 0.7;   // je lis ma réponse en ajoutant ou changeant quelques mots
   }
   function isRepeat(q) {
     const a = words(target), h = words(q);
@@ -217,7 +218,7 @@
   const endMs = () => (rep ? 1200 : AUTO_MS);   // silence qui clôt une phrase
   let ac = null, stream = null, src = null, proc = null;
   let noise = 0.004, inSpeech = false, loudMs = 0, quietMs = 0, segMs = 0;
-  let pre = [], seg = [], segId = 0, interimBusy = false, lastInterim = 0;
+  let pre = [], seg = [], segId = 0, interimBusy = false, lastInterim = 0, segT0 = 0;   // segT0 = début de la parole
   let queue = Promise.resolve();   // les phrases sont traitées dans l'ordre
 
   async function startCapture() {
@@ -258,7 +259,7 @@
       pre.push(x);
       while (pre.length * ms > PRE_MS) pre.shift();
       loudMs = rms > thr ? loudMs + ms : 0;
-      if (loudMs >= START_MS) { inSpeech = true; seg = pre; pre = []; quietMs = 0; segMs = 0; segId++; lastInterim = Date.now(); }
+      if (loudMs >= START_MS) { inSpeech = true; segT0 = Date.now() - pre.length * ms; seg = pre; pre = []; quietMs = 0; segMs = 0; segId++; lastInterim = Date.now(); }
       return;
     }
     seg.push(x);
@@ -269,9 +270,9 @@
   }
 
   function finishSegment() {
-    const audio = seg, rate = ac.sampleRate;
+    const audio = seg, rate = ac.sampleRate, t0 = segT0;
     inSpeech = false; seg = []; loudMs = 0; segId++;   // un interim en vol pour ce segment sera ignoré
-    queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t), () => say('Network…', true));
+    queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), () => say('Network…', true));
   }
 
   function interim() {
@@ -318,7 +319,7 @@
   }
 
   // une phrase complète vient d'être transcrite : nouvelle phrase / question, ou ma propre voix ?
-  function onHeard(q) {
+  function onHeard(q, t0 = Date.now()) {
     if (!q) return;
     if (rep) {
       liveNew = '';
@@ -326,8 +327,8 @@
       else { target = q; say('New'); }
       render(); return;
     }
-    if (isEcho(q)) { if (lastAsk) lastAsk.echoed = true; say('You ✓'); return; }
-    ask(q);
+    if (isEcho(q)) { say('You ✓'); return; }   // je lis la réponse
+    ask(q);   // sinon Claude tranche : vraie question / ajout / correction, ou moi qui relis (« OK »)
   }
 
   // retour après verrouillage / arrière-plan : iOS a pu couper le micro, on le reprend
@@ -343,8 +344,8 @@
 
   function clearText() {
     curPx = 999;
-    try { ctrl?.abort(); } catch {}
-    ctrl = null; answer = ''; answering = false; target = ''; liveNew = '';
+    for (const R of reqs) { R.dropped = true; try { R.ctrl.abort(); } catch {} }
+    reqs.clear(); active = null; answer = ''; answering = false; target = ''; liveNew = '';
     segId++;   // les transcriptions en cours sont ignorées
     render();
   }
@@ -382,42 +383,68 @@
     mic.disabled = true;
   }
 
-  // envoie la question entendue à l'IA et affiche la réponse au fil de l'eau
-  async function ask(q) {
-    if (!q) { say('No question', true); return; }
-    // réponse précédente encore en cours = question coupée par une pause : on fusionne
-    const looksNew = QSTART.has(words(q)[0]);   // « where did you… » = vraie nouvelle question
-    if (answering && pending && pending.conv === conv && !looksNew) {
-      const k = history.indexOf(pending.u);
-      if (k >= 0) { q = join(pending.u.content, q); history.splice(k, 1); }
-    } else if (lastAsk && lastAsk.conv === conv && !lastAsk.echoed && Date.now() - lastAsk.t < MERGE_MS
-               && !looksNew) {
-      // réponse déjà finie mais pas encore lue, et la phrase ne commence pas comme une question : c'est la suite
-      const k = history.indexOf(lastAsk.u);
-      if (k >= 0 && !/^OK\.?$/i.test(history[k + 1]?.content ?? '')) {   // jamais dans un contexte : la question doit être répondue
-        q = join(lastAsk.u.content, q);
-        history.splice(k, history[k + 1]?.role === 'assistant' ? 2 : 1);
+  // envoie ce qui a été entendu à l'IA. Rien n'est coupé d'avance : la réponse affichée reste à l'écran
+  // et continue de s'écrire jusqu'à ce que la nouvelle réponse commence vraiment.
+  //  - phrase ajoutée avant que la réponse ait commencé (question coupée par une pause) : fusionnée à la question
+  //  - ajout / correction pendant ou après la réponse : envoyé à la suite, avec la réponse déjà écrite
+  //  - moi qui relis ma réponse : Claude répond « OK », on l'ignore et la réponse en cours continue
+  const isOK = (t) => /^\s*OK\.?\s*$/i.test(t);
+  const maybeOK = (t) => /^\s*O?K?\.?\s*$/i.test(t);   // début de flux encore ambigu
+  const live = () => [...reqs].some((R) => !R.done);
+
+  function commit(R) {   // range la paire question/réponse dans l'échange, dans l'ordre d'arrivée
+    if (!R.shown || R.committed || R.dropped || R.conv !== conv || !R.got.trim() || isOK(R.got)) return;   // jamais affichée : rien à garder
+    R.committed = [R.u, { role: 'assistant', content: R.got.trim() }];
+    history.push(...R.committed);
+  }
+
+  function takeOver(R) {   // la nouvelle réponse commence : elle remplace l'affichage
+    if (active === R) return;
+    for (const O of reqs) {
+      if (O === R || O.t > R.t) continue;   // les plus anciennes s'arrêtent
+      if (O === R.replaces) {   // question fusionnée : l'ancienne version disparaît de l'échange
+        O.dropped = true;
+        if (O.committed) history = history.filter((m) => !O.committed.includes(m));
       }
+      try { O.ctrl.abort(); } catch {}
     }
-    try { ctrl?.abort(); } catch {}
-    const my = ctrl = new AbortController(), myConv = conv;
-    const u = { role: 'user', content: q };
-    history.push(u);
-    pending = { u, conv };
-    lastAsk = { u, conv, t: Date.now(), echoed: false };
-    let got = '', ok = false;
-    errMsg = ''; answer = ''; answering = true; curPx = 999;
+    if (R.replaces?.committed) history = history.filter((m) => !R.replaces.committed.includes(m));
+    active = R; R.shown = true; curPx = 999; box.scrollTop = 0;   // nouvelle réponse : on repart du haut
+  }
+
+  async function ask(q) {
+    if (!q) return;
+    const prev = active && !active.done ? active : [...reqs].filter((R) => !R.done).pop() || null;
+    const R = { conv, got: '', ctrl: new AbortController(), t: performance.now(), done: false };
+    let msgs;
+    if (prev && !prev.got.trim()) {   // la réponse n'a pas commencé : c'est la suite de la question
+      R.u = { role: 'user', content: join(prev.u.content, q) }; R.replaces = prev;
+      msgs = [...history, R.u];
+    } else if (prev) {   // ajout ou correction pendant la réponse : Claude voit ce qu'il a déjà dit
+      R.u = { role: 'user', content: q };
+      msgs = [...history, prev.u, { role: 'assistant', content: prev.got.trim() }, R.u];
+    } else {
+      R.u = { role: 'user', content: q };
+      msgs = [...history, R.u];
+    }
+    reqs.add(R);
+    errMsg = ''; answering = true;
     say('Answering…'); render();
     const eat = (l) => {
       if (!l.startsWith('data: ')) return;
       const d = l.slice(6).trim();
       if (d === '[DONE]') return;
-      try { const j = JSON.parse(d); got += j.response ?? j.choices?.[0]?.delta?.content ?? ''; } catch {}
+      try { const j = JSON.parse(d); R.got += j.response ?? j.choices?.[0]?.delta?.content ?? ''; } catch {}
     };
+    const show = () => {
+      if (!maybeOK(R.got)) takeOver(R);
+      if (active === R) { answer = R.got; render(); }
+    };
+    let ok = false;
     try {
       const r = await fetch(RELAIS, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messages: history }), signal: my.signal,
+        body: JSON.stringify({ messages: msgs }), signal: R.ctrl.signal,
       });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.erreur || 'HTTP ' + r.status); }
       const reader = r.body.getReader(), dec = new TextDecoder();
@@ -429,36 +456,22 @@
         const lines = buf.split('\n');
         buf = lines.pop();
         lines.forEach(eat);
-        // « OK » = simple contexte : on ne l'affiche pas pendant le streaming
-        answer = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
-        render();
+        show();
       }
       eat(buf.trim());
-      answer = /^\s*O?K?\.?\s*$/i.test(got) ? '' : got;
+      show();
       ok = true;
     } catch (e) {
-      if (e.name !== 'AbortError') {
-        if (!got) answer = '⚠ ' + (e.message || 'Network unavailable');
-        say('Error', true);
-      }
+      if (e.name !== 'AbortError' && !active) { answer = '⚠ ' + (e.message || 'Network unavailable'); say('Error', true); }
     } finally {
-      // chaque réponse reste collée à SA question ; question abandonnée ou sans réponse : retirée
-      const k = history.indexOf(u);
-      if (conv === myConv && k >= 0) {
-        if (got.trim()) history.splice(k + 1, 0, { role: 'assistant', content: got.trim() });   // même partielle
-        else history.splice(k, 1);
+      R.done = true; reqs.delete(R);
+      commit(R);   // même partielle (coupée par une nouvelle réponse) : c'est ce qui était affiché
+      answering = live();
+      if (R.conv === conv && !status.classList.contains('err')) {
+        if (ok && isOK(R.got)) say(answering ? 'Answering…' : 'You ✓');   // je relisais : rien ne change
+        else if (!answering) say('Q' + history.filter((m) => m.role === 'assistant').length);
       }
-      if (pending?.u === u) pending = null;
-      if (ctrl === my) {
-        ctrl = null; answering = false;
-        if (ok) {
-          const isCtx = /^\s*OK\.?\s*$/i.test(got);
-          if (isCtx) answer = '✓ Context saved. Waiting for the question…';
-          const n = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).length;
-          say(isCtx ? 'Context' : 'Q' + n);
-        }
-        render();
-      }
+      render();
     }
   }
 
@@ -466,7 +479,7 @@
   mic.onclick = () => (listening ? stop() : start());
 
   // Clear = nouveau contexte : on oublie tout l'échange
-  $('clear').onclick = () => { conv++; history = []; pending = null; lastAsk = null; clearText(); say('New interview'); };
+  $('clear').onclick = () => { conv++; history = []; clearText(); say('New interview'); };
 
   render();
 </script>

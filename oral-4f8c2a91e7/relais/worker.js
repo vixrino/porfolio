@@ -1,7 +1,10 @@
-// Relais « Réponse » : la page envoie l'échange transcrit (contexte, questions, réponses), Workers AI (gratuit) répond en streaming.
+// Relais « Réponse » : la page envoie l'échange transcrit (questions, réponses), Claude répond en streaming.
+// Sans clé ANTHROPIC_API_KEY (secret Cloudflare), on retombe sur Llama (Workers AI, gratuit).
+import Anthropic from '@anthropic-ai/sdk';
 import PERSONNE from './personne.txt';   // la personne jouée : à modifier dans personne.txt, puis redéployer
 const ORIGINE = 'https://vixrino.github.io';
-const MODELE = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+const MODELE = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';   // secours sans clé Anthropic
+const CLAUDE = 'claude-sonnet-5-5';   // modifiable par la variable CLAUDE_MODEL (wrangler.toml)
 const NOVA = '@cf/deepgram/nova-3';                     // transcription sans la Dictée iOS (qui fait du bruit)
 const WHISPER = '@cf/openai/whisper-large-v3-turbo';
 const MAX_AUDIO = 3_000_000;
@@ -14,11 +17,15 @@ ${PERSONNE.trim()}
 Messages come from live speech-to-text and may contain recognition errors: infer the intended words.
 The exchange may also add details about you or your situation: take them as true.
 Use the whole exchange and stay consistent with the person's facts and with what you already said.
+Before answering, check that every number, tool, result and detail you use belongs to the story you are telling, exactly as written in the person's background: never swap or combine details between stories or within a story.
 If a prepared answer exists for the question, give that answer in your own spoken words, keeping its facts and numbers.
 If nothing covers a question, build the answer from the person's real background; never invent jobs, projects, numbers or dates.
+If the interviewer's last message continues, completes or corrects their previous question (a pause cut it, "I forgot to say...", "actually I meant..."), answer the whole updated question again from the start, taking the change into account.
+The microphone also hears the candidate reading your answers aloud. If the last message is not a new question or remark from the interviewer, but the candidate reading or paraphrasing one of your previous answers (same ideas, maybe with skipped, changed or filler words like "so", "um", "basically", maybe cut mid-sentence), reply with exactly OK and nothing else.
 Never step out of the role: never say you are an AI, an assistant or playing a character.
 Reply with what the person says aloud:
-- 4 or 5 short sentences, 70 to 85 words (30 seconds aloud), never fewer than 60 and never more than 95, even for follow-ups like "go on" or "give more detail";
+- length by question type: behavioral "tell me about a time" questions 150 to 230 words (60 to 90 seconds aloud); "why / what / how would you" questions and follow-ups 60 to 100 words (20 to 40 seconds); SQL and business-case questions 80 to 150 words;
+- short sentences, one idea each;
 - natural spoken English, in the person's voice;
 - start directly with the answer, no preamble, no restating the question;
 - statements only: no question marks, no rhetorical questions;
@@ -75,6 +82,50 @@ async function transcrire(req, env) {
   }
 }
 
+// Claude en streaming, renvoyé au même format SSE que Workers AI : la page n'a rien à changer
+async function claude(env, echange) {
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+  const model = env.CLAUDE_MODEL || CLAUDE;
+  // l'échange doit commencer par une question et alterner question / réponse
+  const messages = [];
+  for (const m of echange) {
+    if (!messages.length && m.role !== 'user') continue;
+    const last = messages[messages.length - 1];
+    if (last && last.role === m.role) last.content += '\n' + m.content; else messages.push({ ...m });
+  }
+  const params = {
+    model,
+    max_tokens: 4000,
+    system: CONSIGNE,
+    cache_control: { type: 'ephemeral' },   // la consigne (avec personne.txt) est mise en cache entre les questions
+    output_config: { effort: 'low' },       // réfléchit peu : premier mot plus rapide
+    ...(/sonnet-5-5/.test(model) ? { thinking: { type: 'between_tools' } } : {}),   // Sonnet 5.5 : pas de réflexion avant d'écrire, premier mot immédiat
+    messages,
+  };
+  // repli serveur si une réponse est refusée par les filtres de sécurité (pas disponible pour Haiku)
+  const stream = /haiku/.test(model)
+    ? client.messages.stream(params)
+    : client.beta.messages.stream({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' });
+  await stream.withResponse();   // erreur d'API (clé, quota) levée ici, avant d'ouvrir le flux
+  const enc = new TextEncoder();
+  const body = new ReadableStream({
+    async start(ctrl) {
+      const send = (d) => ctrl.enqueue(enc.encode('data: ' + d + '\n\n'));
+      try {
+        for await (const ev of stream) {
+          if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') send(JSON.stringify({ response: ev.delta.text }));
+        }
+      } catch (e) {
+        send(JSON.stringify({ response: ' [interrupted]' }));
+      }
+      send('[DONE]');
+      ctrl.close();
+    },
+    cancel() { stream.abort(); },
+  });
+  return new Response(body, { headers: { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
+}
+
 export default {
   async fetch(req, env) {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
@@ -91,9 +142,10 @@ export default {
 
     try {
       // la personne est fixe (personne.txt) : chaque phrase entendue est une question à laquelle on répond
+      if (env.ANTHROPIC_API_KEY) return await claude(env, echange);
       const flux = await env.AI.run(MODELE, {
         messages: [{ role: 'system', content: CONSIGNE }, ...echange],
-        max_tokens: 300,
+        max_tokens: 600,
         temperature: 0.3,
         stream: true,
       });
