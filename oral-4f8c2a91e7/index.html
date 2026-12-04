@@ -111,7 +111,7 @@
   }
   let answer = '', answering = false;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
-  const AUTO_MS = 2300;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
+  const AUTO_MS = 1500;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
   const v2 = true;   // mains libres : le micro reste ouvert, chaque question reçoit sa réponse
   // Repeat : on affiche la phrase à répéter, on ignore ma répétition, la phrase suivante la remplace
   const rep = false; let target = '', liveNew = '';   // (ancien mode Repeat, plus utilisé)
@@ -260,7 +260,7 @@
   let queue = Promise.resolve();   // les phrases sont traitées dans l'ordre
   // réponse préparée en avance : dès SPEC_MS de silence, on transcrit et on lance Claude en caché ;
   // elle s'affiche dès que le silence atteint AUTO_MS, et elle est jetée si la parole reprend avant
-  const SPEC_MS = 600, SPEC_MAX_MS = 10000;   // au-delà de 10 s de parole c'est une lecture : pas de transcription en double
+  const SPEC_MS = 400, SPEC_MAX_MS = 10000;   // au-delà de 10 s de parole c'est une lecture : pas de transcription en double
   let spec = null;   // { text: Promise<texte>, R, echo, cancel }
   function cancelSpec() {
     if (!spec) return;
