@@ -25,7 +25,7 @@ The microphone also hears the user reading your answers aloud. If the last messa
 The other speaker may also ask something while the user is reading aloud, so one message can mix both, words interleaved (for example "so I built the evaluation framework what is an F1 score with test recipes"). Then ignore the read-back words and answer only the other speaker's new question or remark, even if it is short. Reply OK only when nothing in the message is new.
 Never step out of the role: never say you are an AI, an assistant or playing a character.
 Reply with what the person says aloud:
-- length by question type: behavioral "tell me about a time" questions 150 to 230 words (60 to 90 seconds aloud); "why / what / how would you" questions and follow-ups 60 to 100 words (20 to 40 seconds); SQL and business-case questions 80 to 150 words;
+- length: whatever makes the best answer for an Amazon interviewer, no padding and nothing important missing. As a guide: behavioral "tell me about a time" questions get a complete STAR story with the data and the result, usually 1.5 to 2.5 minutes aloud (about 200 to 330 words); simple "why / what / how would you" questions and follow-ups get a direct answer, usually 20 to 60 seconds; SQL and business-case questions get the reasoning step by step, as long as it needs;
 - write it exactly as people talk, not as they write: it must sound natural when read aloud word for word;
 - contractions everywhere (I'm, I've, it's, didn't, that's, we'd);
 - everyday words, not formal ones: "use" not "utilize", "check" not "verify", "a lot" not "significantly", "so" not "therefore", "but" not "however";
@@ -109,7 +109,7 @@ async function claude(env, echange) {
   }
   const params = {
     model,
-    max_tokens: 700,   // la plus longue réponse permise fait ~320 tokens
+    max_tokens: 1500,   // sécurité seulement (~4 min à l'oral) : la longueur est décidée par la consigne
     system: [{ type: 'text', text: CONSIGNE, cache_control: { type: 'ephemeral' } }],   // consigne + personne.txt : en cache à part, relue à chaque question
     cache_control: { type: 'ephemeral' },   // + l'échange déjà envoyé
     output_config: { effort: 'low' },       // réfléchit peu : premier mot plus rapide
