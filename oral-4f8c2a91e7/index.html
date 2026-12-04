@@ -62,6 +62,12 @@
     border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .85rem; font-weight: 600;
     min-height: 44px; touch-action: manipulation; transition: background .2s, color .2s;
   }
+  #prev {
+    background: transparent; color: var(--fg); border: 1px solid var(--border);
+    border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .85rem;
+    min-height: 44px; touch-action: manipulation;
+  }
+  #prev.on { background: var(--fg); color: var(--bg); }
   #newq.on { background: #2f80ed; border-color: #2f80ed; color: #fff; }
   #text.answer { color: var(--answer-txt); }
   #status { color: var(--muted); font-size: .8rem; text-align: center; min-height: 1.2em; }
@@ -82,6 +88,7 @@
     <button id="mic" aria-label="Start / stop listening">
       <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
     </button>
+    <button id="prev" title="Shortcut: P">◀ Prev</button>
     <button id="newq" aria-pressed="false" title="Shortcut: Q">New Q</button>
     <button id="clear">Clear</button>
     <div id="status"></div>
@@ -95,6 +102,13 @@
   let listening = false;
   let wakeLock = null, curPx = 999, errMsg = '';
   const RELAIS = 'https://oral-reponse.dictees-d9709349.workers.dev';
+  let back = 0;   // ◀ Prev : 0 = réponse en cours, 1 = celle d'avant, 2 = encore avant…
+  // réponses passées, sans celle affichée en ce moment
+  function olds() {
+    const a = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).map((m) => m.content);
+    if (a.length && a[a.length - 1] === answer.trim()) a.pop();
+    return a;
+  }
   let answer = '', answering = false;   // réponse IA affichée à la place de la question
   // V2 : on n'affiche jamais la question, seulement la réponse (déclenchée après un silence)
   const AUTO_MS = 2300;   // silence qui clôt une question (plus court = coupe les phrases en pleine pause)
@@ -120,6 +134,7 @@
   function isEcho(q) {
     const refs = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).slice(-2).map((m) => m.content);
     if (answering) refs.push(answer);
+    if (back) { const o = olds(); if (o[o.length - back]) refs.push(o[o.length - back]); }   // je relis l'ancienne réponse affichée
     const a = words(refs.join(' '));
     const h = words(q);
     if (h.length < 3) return !h.some((w) => QWORDS.has(w));   // « so yeah », « um okay » : bruit
@@ -183,6 +198,11 @@
       text.textContent = liveNew || target;
       text.dataset.ph = listening ? 'Listening…' : 'Repeat mode: tap the mic — it shows each sentence to repeat.';
       fit(); return;
+    }
+    if (back) {   // ◀ Prev : une ancienne réponse, en attendant la prochaine
+      const o = olds(), t = o[o.length - back];
+      if (t) { text.classList.add('answer'); text.textContent = t; fit(); return; }
+      back = 0;
     }
     const showAnswer = answering || answer;
     text.classList.toggle('answer', !!showAnswer);
@@ -412,7 +432,7 @@
     curPx = 999;
     cancelSpec(); gen++; setForce(false);
     for (const R of reqs) { R.dropped = true; try { R.ctrl.abort(); } catch {} }
-    reqs.clear(); active = null; answer = ''; answering = false; target = ''; liveNew = '';
+    reqs.clear(); active = null; back = 0; answer = ''; answering = false; target = ''; liveNew = '';
     segId++;   // les transcriptions en cours sont ignorées
     render();
   }
@@ -476,7 +496,7 @@
       try { O.ctrl.abort(); } catch {}
     }
     if (R.replaces?.committed) history = history.filter((m) => !R.replaces.committed.includes(m));
-    active = R; R.shown = true; curPx = 999; box.scrollTop = 0;   // nouvelle réponse : on repart du haut
+    active = R; R.shown = true; curPx = 999; setBack(0); box.scrollTop = 0;   // nouvelle réponse : on repart du haut
   }
 
   async function ask(q, S, force = false) {   // S : réponse préparée en avance, gardée cachée jusqu'à R.release()
@@ -565,10 +585,23 @@
     setForce(!forceNew);
     if (spec && spec.force !== forceNew) cancelSpec();   // la réponse préparée est refaite avec le bon réglage
   };
+  // ◀ Prev : chaque appui remonte d'une réponse ; après la plus ancienne, retour à la réponse actuelle
+  function setBack(n) {
+    back = n;
+    $('prev').classList.toggle('on', !!n);
+    $('prev').textContent = n ? '◀ Prev ' + n : '◀ Prev';
+  }
+  $('prev').onclick = () => {
+    const n = olds().length;
+    setBack(back >= n ? 0 : back + 1);
+    if (n) { curPx = 999; box.scrollTop = 0; say(back ? 'Previous answer ' + back + ' — tap again to go back further' : 'Latest answer'); }
+    else say('No previous answer');
+    render();
+  };
   // touche Q du clavier = bouton New Q
   document.addEventListener('keydown', (e) => {
-    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key || '').toLowerCase() !== 'q' || e.target?.isContentEditable || /INPUT|TEXTAREA/.test(e.target?.tagName)) return;
-    e.preventDefault(); $('newq').click();
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || !/^[qp]$/i.test(e.key || '') || e.target?.isContentEditable || /INPUT|TEXTAREA/.test(e.target?.tagName)) return;
+    e.preventDefault(); $(e.key.toLowerCase() === 'q' ? 'newq' : 'prev').click();   // Q = New Q, P = ◀ Prev
   });
   $('clear').onclick = () => { conv++; history = []; clearText(); say('New session'); };
 
