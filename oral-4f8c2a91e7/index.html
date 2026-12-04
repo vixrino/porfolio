@@ -57,6 +57,12 @@
     border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .85rem;
     min-height: 44px; touch-action: manipulation;
   }
+  #newq {
+    background: transparent; color: var(--fg); border: 1px solid var(--border);
+    border-radius: 999px; padding: 10px 14px; font: inherit; font-size: .85rem; font-weight: 600;
+    min-height: 44px; touch-action: manipulation; transition: background .2s, color .2s;
+  }
+  #newq.on { background: #2f80ed; border-color: #2f80ed; color: #fff; }
   #text.answer { color: var(--answer-txt); }
   #status { color: var(--muted); font-size: .8rem; text-align: center; min-height: 1.2em; }
   #status.err { color: var(--accent); }
@@ -76,6 +82,7 @@
     <button id="mic" aria-label="Start / stop listening">
       <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
     </button>
+    <button id="newq" aria-pressed="false">New Q</button>
     <button id="clear">Clear</button>
     <div id="status"></div>
   </div>
@@ -237,12 +244,18 @@
     if (spec.R) { spec.R.dropped = spec.R.cancel = true; try { spec.R.ctrl.abort(); } catch {} }
     spec = null;
   }
+  // bouton « New Q » enclenché : la phrase en cours (ou la suivante) est une nouvelle question, jamais prise pour ma lecture
+  let forceNew = false;
+  function setForce(v) {
+    forceNew = v;
+    $('newq').classList.toggle('on', v); $('newq').setAttribute('aria-pressed', String(v));
+  }
   function startSpec() {
-    const S = { cancel: false, R: null, echo: false };
+    const S = { cancel: false, R: null, echo: false, force: forceNew };
     spec = S;
     S.text = transcribe(seg.slice(), ac.sampleRate).then((q) => {
       if (S.cancel || !q) return q;
-      if (isEcho(q)) S.echo = true; else ask(q, S);
+      if (!S.force && isEcho(q)) S.echo = true; else ask(q, S, S.force);
       return q;
     });
   }
@@ -255,7 +268,7 @@
   function release(S, q, t0) {
     if (!q) return;
     if (S.echo) { say('You ✓'); return; }
-    if (S.R && !S.R.cancel) S.R.release(); else onHeard(q, t0);
+    if (S.R && !S.R.cancel) S.R.release(); else onHeard(q, t0, S.force);
   }
 
   async function startCapture() {
@@ -312,8 +325,10 @@
     const audio = seg, rate = ac.sampleRate, t0 = segT0;
     inSpeech = false; seg = []; loudMs = 0; segId++;   // un interim en vol pour ce segment sera ignoré
     const S = spec; spec = null;
+    const force = forceNew; if (force) setForce(false);   // utilisé pour cette question : le bouton se relâche
+    if (S) S.force = S.force || force;
     if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0), (e) => netErr(e));   // déjà prête
-    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), (e) => netErr(e));
+    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0, force), (e) => netErr(e));
   }
 
   function interim() {
@@ -360,7 +375,7 @@
   }
 
   // une phrase complète vient d'être transcrite : nouvelle phrase / question, ou ma propre voix ?
-  function onHeard(q, t0 = Date.now()) {
+  function onHeard(q, t0 = Date.now(), force = false) {
     if (!q) return;
     if (rep) {
       liveNew = '';
@@ -368,6 +383,7 @@
       else { target = q; say('New'); }
       render(); return;
     }
+    if (force) { ask(q, null, true); return; }   // bouton New Q : c'est une question, même mêlée à ma lecture
     if (isEcho(q)) { say('You ✓'); return; }   // je lis la réponse
     ask(q);   // sinon Claude tranche : vraie question / ajout / correction, ou moi qui relis (« OK »)
   }
@@ -454,7 +470,7 @@
     active = R; R.shown = true; curPx = 999; box.scrollTop = 0;   // nouvelle réponse : on repart du haut
   }
 
-  async function ask(q, S) {   // S : réponse préparée en avance, gardée cachée jusqu'à R.release()
+  async function ask(q, S, force = false) {   // S : réponse préparée en avance, gardée cachée jusqu'à R.release()
     if (!q) return;
     const prev = active && !active.done ? active : [...reqs].filter((R) => !R.done && !R.hold).pop() || null;
     const R = { conv, got: '', ctrl: new AbortController(), t: performance.now(), done: false, hold: !!S };
@@ -504,7 +520,7 @@
     try {
       const r = await fetch(RELAIS, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messages: msgs }), signal: R.ctrl.signal,
+        body: JSON.stringify({ messages: msgs, nouvelle: force }), signal: R.ctrl.signal,
       });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.erreur || 'HTTP ' + r.status); }
       const reader = r.body.getReader(), dec = new TextDecoder();
@@ -534,6 +550,11 @@
   mic.onclick = () => (listening ? stop() : start());
 
   // Clear = nouveau contexte : on oublie tout l'échange
+  // New Q : la phrase en cours ou la suivante est une nouvelle question ; retoucher annule
+  $('newq').onclick = () => {
+    setForce(!forceNew);
+    if (spec && spec.force !== forceNew) cancelSpec();   // la réponse préparée est refaite avec le bon réglage
+  };
   $('clear').onclick = () => { conv++; history = []; clearText(); say('New session'); };
 
   render();

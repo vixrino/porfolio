@@ -146,6 +146,10 @@ export default {
     const dernier = echange[echange.length - 1];
     if (!dernier || dernier.role !== 'user' || !/[\p{L}\p{N}]/u.test(dernier.content)) return reponse(400, { erreur: 'Empty question.' });
 
+    // bouton « New Q » de la page : le dernier message contient forcément une nouvelle question
+    if (corps.nouvelle === true) echange[echange.length - 1] = { role: 'user', content:
+      '[New question from the other speaker: answer it, never reply OK. If some words are just the user reading a previous answer aloud, ignore them.]\n' + dernier.content };
+
     try {
       // la personne est fixe (personne.txt) : chaque phrase entendue est une question à laquelle on répond
       if (env.ANTHROPIC_API_KEY) return await claude(env, echange);
