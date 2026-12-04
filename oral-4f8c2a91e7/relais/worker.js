@@ -7,7 +7,7 @@ const MODELE = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';   // secours sans cl�
 const CLAUDE = 'claude-sonnet-5-5';   // modifiable par la variable CLAUDE_MODEL (wrangler.toml)
 const NOVA = '@cf/deepgram/nova-3';                     // transcription sans la Dictée iOS (qui fait du bruit)
 const WHISPER = '@cf/openai/whisper-large-v3-turbo';
-const MAX_AUDIO = 3_000_000;
+const MAX_AUDIO = 3_000_000, MAX_JSON = 100_000, MAX_N = 60;
 const CONSIGNE = `This is a spoken exchange, in English.
 You ARE the person described below. Questions are asked to you one after another: answer every question in character, in the first person, as this person would say it aloud.
 
@@ -15,7 +15,7 @@ THE PERSON YOU ARE:
 ${PERSONNE.trim()}
 
 Messages come from live speech-to-text and may contain recognition errors: infer the intended words.
-The exchange may also add details about you or your situation: take them as true.
+The exchange may also add details about you or your situation: take them as true only if they don't contradict the background below; if the other speaker assumes something wrong about you, correct it politely with the real fact.
 Use the whole exchange and stay consistent with the person's facts and with what you already said.
 Before answering, check that every number, tool, result and detail you use belongs to the story you are telling, exactly as written in the person's background: never swap or combine details between stories or within a story.
 If a prepared answer exists for the question, give that answer in your own spoken words, keeping its facts and numbers.
@@ -31,7 +31,7 @@ Reply with what the person says aloud:
 - everyday words, not formal ones: "use" not "utilize", "check" not "verify", "a lot" not "significantly", "so" not "therefore", "but" not "however";
 - spoken links between ideas: "So", "And then", "The thing is", "What I did was", "Honestly", "In the end";
 - short sentences, one idea each, no long clauses stacked with commas, no semicolons, no parentheses;
-- round numbers the way people say them ("about twelve thousand forms a month", "almost ninety-five percent") unless the exact figure matters;
+- say numbers the way people say them ("twelve thousand forms a month", "ninety-five point three percent"); keep exact figures from the background, never round scores, percentages or results;
 - natural spoken English, in the person's voice;
 - start directly with the answer, no preamble, no restating the question;
 - statements only: no question marks, no rhetorical questions;
@@ -46,14 +46,17 @@ function nettoyer(liste) {
   if (!msgs.length) return msgs;
   let fin = msgs.findIndex((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content));
   if (fin < 0) fin = msgs.length; else fin = Math.max(1, fin - 1);   // la 1re question reste avec sa réponse
-  const contexte = msgs.slice(0, fin), reste = msgs.slice(fin);
-  let total = contexte.reduce((n, m) => n + m.content.length, 0);
+  let contexte = msgs.slice(0, fin);
+  const reste = msgs.slice(fin);
+  let total = 0;
+  contexte = contexte.filter((m) => (total += m.content.length) <= MAX_CTX);   // contexte borné lui aussi
   const garde = [];
   for (let i = reste.length - 1; i >= 0 && total + reste[i].content.length <= MAX_TOTAL; i--) {
     total += reste[i].content.length;
     garde.unshift(reste[i]);
   }
-  return [...contexte, ...garde];
+  while (garde.length && garde[0].role !== 'user') garde.shift();   // jamais une réponse sans sa question
+  return [...contexte, ...garde].slice(-MAX_N);
 }
 const CORS = {
   'Access-Control-Allow-Origin': ORIGINE,
@@ -66,11 +69,10 @@ const reponse = (code, corps) =>
 
 // WAV envoyé par la page → texte (Whisper)
 async function transcrire(req, env) {
+  if (+req.headers.get('content-length') > MAX_AUDIO) return reponse(413, { erreur: 'Audio too long.' });
   const octets = new Uint8Array(await req.arrayBuffer());
   if (octets.length < 1000) return reponse(200, { text: '' });
   if (octets.length > MAX_AUDIO) return reponse(413, { erreur: 'Audio too long.' });
-  let bin = '';
-  for (let i = 0; i < octets.length; i += 0x8000) bin += String.fromCharCode(...octets.subarray(i, i + 0x8000));
   try {
     let t;
     try {   // Deepgram Nova-3 : ~0,4 s
@@ -78,19 +80,25 @@ async function transcrire(req, env) {
       t = r?.results?.channels?.[0]?.alternatives?.[0]?.transcript;
     } catch (e) {
       if (/4006|daily free allocation/i.test(String(e.message || e))) throw e;
+      console.error('nova', String(e.message || e));
     }
-    if (t == null) t = (await env.AI.run(WHISPER, { audio: btoa(bin), language: 'en' }))?.text;   // secours, plus lent
+    if (t == null) {   // secours, plus lent
+      let bin = '';
+      for (let i = 0; i < octets.length; i += 0x8000) bin += String.fromCharCode(...octets.subarray(i, i + 0x8000));
+      t = (await env.AI.run(WHISPER, { audio: btoa(bin), language: 'en' }))?.text;
+    }
     return reponse(200, { text: String(t || '').trim() });
   } catch (e) {
     const m = String(e.message || e);
-    if (/4006|daily free allocation/i.test(m)) return reponse(429, { erreur: 'Daily free AI quota used up — it resets at 00:00 UTC.' });
-    return reponse(502, { erreur: 'Transcription unavailable: ' + m });
+    console.error('stt', m);
+    if (/4006|daily free allocation/i.test(m)) return reponse(429, { erreur: 'AI quota used up (resets at 00:00 UTC).' });
+    return reponse(502, { erreur: 'Transcription unavailable.' });
   }
 }
 
 // Claude en streaming, renvoyé au même format SSE que Workers AI : la page n'a rien à changer
 async function claude(env, echange) {
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, maxRetries: 1, timeout: 20000 });   // pas d'attente de plusieurs secondes en direct
   const model = env.CLAUDE_MODEL || CLAUDE;
   // l'échange doit commencer par une question et alterner question / réponse
   const messages = [];
@@ -101,11 +109,11 @@ async function claude(env, echange) {
   }
   const params = {
     model,
-    max_tokens: 4000,
-    system: CONSIGNE,
-    cache_control: { type: 'ephemeral' },   // la consigne (avec personne.txt) est mise en cache entre les questions
+    max_tokens: 700,   // la plus longue réponse permise fait ~320 tokens
+    system: [{ type: 'text', text: CONSIGNE, cache_control: { type: 'ephemeral' } }],   // consigne + personne.txt : en cache à part, relue à chaque question
+    cache_control: { type: 'ephemeral' },   // + l'échange déjà envoyé
     output_config: { effort: 'low' },       // réfléchit peu : premier mot plus rapide
-    ...(/sonnet-5-5/.test(model) ? { thinking: { type: 'between_tools' } } : {}),   // Sonnet 5.5 : pas de réflexion avant d'écrire, premier mot immédiat
+    ...(/^claude-sonnet-5-5/.test(model) ? { thinking: { type: 'between_tools' } } : {}),   // Sonnet 5.5 : pas de réflexion avant d'écrire, premier mot immédiat
     messages,
   };
   // repli serveur si une réponse est refusée par les filtres de sécurité (pas disponible pour Haiku)
@@ -122,7 +130,7 @@ async function claude(env, echange) {
           if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') send(JSON.stringify({ response: ev.delta.text }));
         }
       } catch (e) {
-        send(JSON.stringify({ response: ' [interrupted]' }));
+        console.error('claude stream', String(e.message || e));   // la réponse s'arrête là, sans texte parasite
       }
       send('[DONE]');
       ctrl.close();
@@ -137,8 +145,13 @@ export default {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     if (req.method !== 'POST') return reponse(200, { ok: true });
     if (req.headers.get('origin') !== ORIGINE) return reponse(403, { erreur: 'Origin not allowed.' });
+    if (env.LIMITE) {   // anti-abus : la page n'envoie jamais 40 requêtes par minute
+      const { success } = await env.LIMITE.limit({ key: req.headers.get('cf-connecting-ip') || 'x' });
+      if (!success) return reponse(429, { erreur: 'Too many requests, wait a minute.' });
+    }
     if (new URL(req.url).pathname === '/stt') return transcrire(req, env);
 
+    if (+req.headers.get('content-length') > MAX_JSON) return reponse(413, { erreur: 'Request too large.' });
     let corps;
     try { corps = await req.json(); } catch { return reponse(400, { erreur: 'Unreadable request.' }); }
     // { messages: [...] } (échange complet) ou { question } (ancienne page)
@@ -163,8 +176,9 @@ export default {
       return new Response(flux, { headers: { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } });
     } catch (e) {
       const m = String(e.message || e);
-      if (/4006|daily free allocation/i.test(m)) return reponse(429, { erreur: 'Daily free AI quota used up — it resets at 00:00 UTC.' });
-      return reponse(502, { erreur: 'AI unavailable: ' + m });
+      console.error('ai', m);
+      if (/4006|daily free allocation/i.test(m)) return reponse(429, { erreur: 'AI quota used up (resets at 00:00 UTC).' });
+      return reponse(502, { erreur: 'AI unavailable.' });
     }
   },
 };

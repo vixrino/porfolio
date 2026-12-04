@@ -116,7 +116,7 @@
   const WH = new Set(['why', 'what', 'how', 'who', 'when', 'where', 'which', 'whose']);
   const asksLikeQuestion = (h) => (WH.has(h[0]) && AUX.has(h[1])) || (QSTART.has(h[0]) && !WH.has(h[0]) && PRON.has(h[1]))
     || ['tell', 'give', 'describe', 'explain'].includes(h[0]);
-  const words = (s) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, ' ').split(/\s+/).filter(Boolean);
+  const words = (s) => s.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9' ]+/g, ' ').split(/\s+/).filter(Boolean);
   function isEcho(q) {
     const refs = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).slice(-2).map((m) => m.content);
     if (answering) refs.push(answer);
@@ -245,7 +245,7 @@
     spec = null;
   }
   // bouton « New Q » enclenché : la phrase en cours (ou la suivante) est une nouvelle question, jamais prise pour ma lecture
-  let forceNew = false;
+  let forceNew = false, gen = 0;   // gen : change à chaque Clear, ce qui était en file est ignoré
   function setForce(v) {
     forceNew = v;
     $('newq').classList.toggle('on', v); $('newq').setAttribute('aria-pressed', String(v));
@@ -253,19 +253,25 @@
   function startSpec() {
     const S = { cancel: false, R: null, echo: false, force: forceNew };
     spec = S;
-    S.text = transcribe(seg.slice(), ac.sampleRate).then((q) => {
+    const before = queue;   // les phrases précédentes passent d'abord à Claude
+    S.text = Promise.all([transcribe(seg.slice(), ac.sampleRate), before.catch(() => {})]).then(([q]) => {
       if (S.cancel || !q) return q;
+      if (S.force && isNoise(q)) return q;   // un « um » ne consomme pas New Q
       if (!S.force && isEcho(q)) S.echo = true; else ask(q, S, S.force);
       return q;
     });
+    S.text.catch(() => {});   // spec annulée dont la transcription échoue : sans bruit
   }
   // erreur de transcription : le vrai message (quota du jour épuisé…) plutôt qu'un simple « Network »
-  function netErr(e) {
+  function netErr(e, g) {
+    if (g !== gen) return;
     const m = String(e?.message || '');
-    if (/quota/i.test(m)) say('Mic quota used up until 1 am', true);   // la réponse affichée reste à l'écran
-    else say('Network…', true);
+    say(/quota|too many/i.test(m) ? m : 'Network…', true);   // la réponse affichée reste à l'écran
   }
-  function release(S, q, t0) {
+  const isNoise = (q) => { const h = words(q || ''); return h.length < 3 && !h.some((w) => QWORDS.has(w)); };
+  function release(S, q, t0, g) {
+    if (g !== gen) return;
+    if (S.force && isNoise(q)) { setForce(true); return; }   // bruit : New Q reste enclenché pour la vraie question
     if (!q) return;
     if (S.echo) { say('You ✓'); return; }
     if (S.R && !S.R.cancel) S.R.release(); else onHeard(q, t0, S.force);
@@ -327,8 +333,9 @@
     const S = spec; spec = null;
     const force = forceNew; if (force) setForce(false);   // utilisé pour cette question : le bouton se relâche
     if (S) S.force = S.force || force;
-    if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0), (e) => netErr(e));   // déjà prête
-    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0, force), (e) => netErr(e));
+    const g = gen;
+    if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0, g), (e) => netErr(e, g));   // déjà prête
+    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0, force, g), (e) => netErr(e, g));
   }
 
   function interim() {
@@ -375,7 +382,9 @@
   }
 
   // une phrase complète vient d'être transcrite : nouvelle phrase / question, ou ma propre voix ?
-  function onHeard(q, t0 = Date.now(), force = false) {
+  function onHeard(q, t0 = Date.now(), force = false, g = gen) {
+    if (g !== gen) return;
+    if (force && isNoise(q)) { setForce(true); return; }   // bruit : New Q reste enclenché
     if (!q) return;
     if (rep) {
       liveNew = '';
@@ -393,7 +402,7 @@
     if (document.visibilityState !== 'visible' || !listening) return;
     wakeLock = null; lockScreen();
     const dead = !stream || stream.getAudioTracks().some((t) => t.readyState === 'ended');
-    if (dead) { stopCapture(false); try { await startCapture(); } catch {} }
+    if (dead) { stopCapture(false); try { await startCapture(); } catch { stop(); say('Tap the mic to resume', true); } }
     else { try { await ac.resume(); } catch {} }
   });
   // Safari peut suspendre l'audio : un toucher le relance
@@ -401,7 +410,7 @@
 
   function clearText() {
     curPx = 999;
-    cancelSpec();
+    cancelSpec(); gen++; setForce(false);
     for (const R of reqs) { R.dropped = true; try { R.ctrl.abort(); } catch {} }
     reqs.clear(); active = null; answer = ''; answering = false; target = ''; liveNew = '';
     segId++;   // les transcriptions en cours sont ignorées
@@ -446,7 +455,7 @@
   //  - phrase ajoutée avant que la réponse ait commencé (question coupée par une pause) : fusionnée à la question
   //  - ajout / correction pendant ou après la réponse : envoyé à la suite, avec la réponse déjà écrite
   //  - moi qui relis ma réponse : Claude répond « OK », on l'ignore et la réponse en cours continue
-  const isOK = (t) => /^\s*OK\.?\s*$/i.test(t);
+  const isOK = (t) => /^\s*(OK|okay)[.!]?\s*$/i.test(t);
   const maybeOK = (t) => /^\s*O?K?\.?\s*$/i.test(t);   // début de flux encore ambigu
   const live = () => [...reqs].some((R) => !R.done && !R.hold && !R.cancel);
 
@@ -490,7 +499,8 @@
     const settle = (ok) => {   // fin de la requête (ou libération si elle a fini cachée)
       commit(R);   // même partielle (coupée par une nouvelle réponse) : c'est ce qui était affiché
       answering = live();
-      if (R.conv === conv && !status.classList.contains('err')) {
+      if (R.err && !R.dropped && R.conv === conv) say('⚠ ' + R.err + ' — ask again', true);   // jamais une question perdue en silence
+      else if (R.conv === conv && !status.classList.contains('err')) {
         if (ok && isOK(R.got)) say(answering ? 'Answering…' : 'You ✓');   // je relisais : rien ne change
         else if (!answering) say('Q' + history.filter((m) => m.role === 'assistant').length);
       }
@@ -498,9 +508,9 @@
     };
     const begin = () => { errMsg = ''; answering = true; say('Answering…'); render(); };
     R.release = () => {
-      if (R.cancel || !R.hold) return;
+      if (R.cancel || R.dropped || R.conv !== conv || !R.hold) return;
       R.hold = false; begin();
-      if (R.err && !active) { answer = '⚠ ' + R.err; say('Error', true); }
+      if (R.err) { if (!active) answer = '⚠ ' + R.err; render(); }
       show();
       if (R.done) settle(R.ok);
     };
@@ -539,7 +549,7 @@
       ok = true;
     } catch (e) {
       if (e.name !== 'AbortError') R.err = e.message || 'Network unavailable';
-      if (R.err && !active && !R.hold && !R.cancel) { answer = '⚠ ' + R.err; say('Error', true); }
+      if (R.err && !active && !R.hold && !R.cancel) answer = '⚠ ' + R.err;
     } finally {
       R.done = true; R.ok = ok; reqs.delete(R);
       if (!R.hold && !R.cancel) settle(ok);   // cachée : réglée à la libération ; jetée : rien
@@ -557,7 +567,7 @@
   };
   // touche Q du clavier = bouton New Q
   document.addEventListener('keydown', (e) => {
-    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== 'q') return;
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key || '').toLowerCase() !== 'q' || e.target?.isContentEditable || /INPUT|TEXTAREA/.test(e.target?.tagName)) return;
     e.preventDefault(); $('newq').click();
   });
   $('clear').onclick = () => { conv++; history = []; clearText(); say('New session'); };
