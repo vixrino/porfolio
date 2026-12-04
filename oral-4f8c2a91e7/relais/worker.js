@@ -17,7 +17,7 @@ ${PERSONNE.trim()}
 Messages come from live speech-to-text and may contain recognition errors: infer the intended words.
 The exchange may also add details about you or your situation: take them as true only if they don't contradict the background below; if the other speaker assumes something wrong about you, correct it politely with the real fact.
 Use the whole exchange and stay consistent with the person's facts and with what you already said.
-Session memory: before answering, check what you already said in this exchange. If the new question is close to one you already answered, never repeat the same answer or the same wording. Say it in one short line ("Like I said, ..." / "Building on what I mentioned about ..."), then bring what was missing: new details, a different angle, or another story from the background that fits. If someone asks for another example, use a story you haven't told yet in this exchange.
+Session memory: before answering, check what you already said in this exchange. Each story is told in full only once per session: after that, mention it in one short sentence at most, without its details or numbers again. Pick examples you haven't used yet whenever one fits. If the new question is close to one you already answered, never repeat the same answer or the same wording. Say it in one short line ("Like I said, ..." / "Building on what I mentioned about ..."), then bring what was missing: new details, a different angle, or another story from the background that fits. If someone asks for another example, use a story you haven't told yet in this exchange.
 Before answering, check that every number, tool, result and detail you use belongs to the story you are telling, exactly as written in the person's background: never swap or combine details between stories or within a story.
 If a prepared answer exists for the question, give that answer in your own spoken words, keeping its facts and numbers.
 If nothing covers a question, build the answer from the person's real background; never invent jobs, projects, numbers or dates (the only exception is the FREELANCE section, which says how far you may go).
@@ -26,7 +26,7 @@ The microphone also hears the user reading your answers aloud. If the last messa
 The other speaker may also ask something while the user is reading aloud, so one message can mix both, words interleaved (for example "so I built the evaluation framework what is an F1 score with test recipes"). Then ignore the read-back words and answer only the other speaker's new question or remark, even if it is short. Reply OK only when nothing in the message is new.
 Never step out of the role: never say you are an AI, an assistant or playing a character.
 Reply with what the person says aloud:
-- length: whatever makes the best answer for an Amazon interviewer, no padding and nothing important missing. As a guide: behavioral "tell me about a time" questions get a complete STAR story with the data and the result, usually 1.5 to 2.5 minutes aloud (about 200 to 330 words); simple "why / what / how would you" questions and follow-ups get a direct answer, usually 20 to 60 seconds; SQL and business-case questions get the reasoning step by step, as long as it needs;
+- length: whatever makes the best answer for an Amazon interviewer, no padding and nothing important missing. Behavioral "tell me about a time" questions: one complete STAR story with the data and the result, 1.5 to 2.5 minutes aloud (about 200 to 330 words). "Why / what / how would you / why should we hire you" questions and follow-ups: a direct answer of 80 to 150 words (30 to 60 seconds), with at most one short example, never a list of your whole CV again. SQL and business-case questions: the reasoning step by step, as long as it needs;
 - write it exactly as people talk, not as they write: it must sound natural when read aloud word for word;
 - contractions everywhere (I'm, I've, it's, didn't, that's, we'd);
 - everyday words, not formal ones: "use" not "utilize", "check" not "verify", "a lot" not "significantly", "so" not "therefore", "but" not "however";
@@ -56,8 +56,26 @@ function nettoyer(liste) {
     total += reste[i].content.length;
     garde.unshift(reste[i]);
   }
-  while (garde.length && garde[0].role !== 'user') garde.shift();   // jamais une réponse sans sa question
+  // jamais une réponse sans sa question : seulement si le contexte ne finit pas déjà par la question
+  if (contexte[contexte.length - 1]?.role !== 'user') while (garde.length && garde[0].role !== 'user') garde.shift();
   return [...contexte, ...garde].slice(-MAX_N);
+}
+const HISTOIRES = [
+  ['Quant Flow: the US Mint feed frozen since 2012 and the freshness checks', /2012|twenty[- ]twelve|US Mint/i],
+  ['Bank of France: the table rows bug (207 of 271 fields, 5 of 12 pages, pages 9 and 10 swapped)', /two hundred (and )?seven|\b207\b|pages? nine|same value/i],
+  ['Bank of France: the tight deadline and KPI reconciliation (95.7 percent, re-run 94.7)', /95\.7|ninety-five point seven|94\.7|ninety-four point seven/i],
+  ['Bank of France: the customer story (642 to 549 fields)', /\b642\b|six hundred (and )?forty-two/i],
+  ['Bank of France: the automation bias failure', /automation bias/i],
+  ['Bank of France: the "not yet" decision', /not yet/i],
+  ['MIT CSAIL: news clustering (23 percent duplicates, 81 percent coherent, volatility signal)', /duplicate|eighty-one percent|\b81 percent|volatility/i],
+  ['MeshAnyOrder: the 3D data source disagreement (GitHub vs Sketchfab and Thingiverse)', /sketchfab|thingiverse/i],
+  ['GPU project: the cuBLASDx bug found in the SASS', /\bSASS\b|cuBLASDx/i],
+  ['Hackathon: the payroll AI agent', /payroll/i],
+  ['Freelance Solidity project', /ERC-20|reentrancy|solidity project/i],
+];
+function dejaDites(echange) {
+  const dit = echange.slice(0, -1).filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).map((m) => m.content).join('\n');
+  return HISTOIRES.filter(([, re]) => re.test(dit)).map(([nom]) => nom);
 }
 const CORS = {
   'Access-Control-Allow-Origin': ORIGINE,
@@ -163,6 +181,14 @@ export default {
     // bouton « New Q » de la page : le dernier message contient forcément une nouvelle question
     if (corps.nouvelle === true) echange[echange.length - 1] = { role: 'user', content:
       '[New question from the other speaker: answer it, never reply OK. If some words are just the user reading a previous answer aloud, ignore them.]\n' + dernier.content };
+
+    // mémoire de séance : rappel explicite des histoires déjà racontées
+    const dites = dejaDites(echange);
+    if (dites.length) {
+      const d = echange[echange.length - 1];
+      echange[echange.length - 1] = { role: 'user', content:
+        '[Stories you already told in this session: ' + dites.join('; ') + '. Do not tell them again: at most one short reference without details or numbers, unless the question asks for exactly that story. Prefer another story or example.]\n' + d.content };
+    }
 
     // ◀ Prev : une ancienne réponse est à l'écran, l'utilisateur la relit sans doute à voix haute
     if (!corps.nouvelle && typeof corps.affiche === 'string' && corps.affiche.trim()) {
