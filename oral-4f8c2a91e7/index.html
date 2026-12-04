@@ -125,6 +125,13 @@
     const tHit = h.slice(2).filter((w, i) => tri.has(h[i] + ' ' + h[i + 1] + ' ' + w)).length / (h.length - 2);
     // courte question bien tournée (« can you give an example », « is it better than an MLP ») : jamais un écho, sauf lecture mot pour mot
     if (h.length <= 12 && asksLikeQuestion(h) && tHit <= 0.8) return false;
+    // question posée pendant que je lis (« … so the pipeline what's an F1 score … ») : un mot de question
+    // qui ne vient pas de la réponse (aucun de ses deux voisins n'y est) → pas un écho, Claude démêle
+    for (let i = 0; i < h.length - 1; i++) {
+      const w = h[i], cue = WH.has(w) || /^(what|how|who|where|why)'s$/.test(w)
+        || (QSTART.has(w) && (PRON.has(h[i + 1]) || h[i + 1] === 'me'));
+      if (cue && !(i && bi.has(h[i - 1] + ' ' + w)) && !bi.has(w + ' ' + h[i + 1])) return false;
+    }
     return bHit >= 0.3 || uHit >= 0.7;   // je lis ma réponse en ajoutant ou changeant quelques mots
   }
   function isRepeat(q) {
