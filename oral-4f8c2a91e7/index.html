@@ -88,7 +88,7 @@
     <button id="mic" aria-label="Start / stop listening">
       <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>
     </button>
-    <button id="prev" title="Shortcut: P">◀ Prev</button>
+    <button id="prev" title="Shortcuts: P, ← older, → newer">◀ Prev</button>
     <button id="newq" aria-pressed="false" title="Shortcut: Q">New Q</button>
     <button id="clear">Clear</button>
     <div id="status"></div>
@@ -595,17 +595,23 @@
     $('prev').classList.toggle('on', !!n);
     $('prev').textContent = n ? '◀ Prev ' + n : '◀ Prev';
   }
-  $('prev').onclick = () => {
+  // affiche la réponse n crans en arrière (0 = la dernière)
+  function goBack(nb) {
     const n = olds().length;
-    setBack(back >= n ? 0 : back + 1);
-    if (n) { curPx = 999; box.scrollTop = 0; say(back ? 'Previous answer ' + back + ' — tap again to go back further' : 'Latest answer'); }
+    setBack(Math.max(0, Math.min(n, nb)));
+    if (n) { curPx = 999; box.scrollTop = 0; say(back ? 'Previous answer ' + back + '/' + n + '  (← older · → newer)' : 'Latest answer'); }
     else say('No previous answer');
     render();
-  };
-  // touche Q du clavier = bouton New Q
+  }
+  $('prev').onclick = () => goBack(back >= olds().length ? 0 : back + 1);   // le bouton fait le tour
+  // clavier : Q = New Q, P = ◀ Prev, ← = réponse plus ancienne, → = plus récente
   document.addEventListener('keydown', (e) => {
-    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || !/^[qp]$/i.test(e.key || '') || e.target?.isContentEditable || /INPUT|TEXTAREA/.test(e.target?.tagName)) return;
-    e.preventDefault(); $(e.key.toLowerCase() === 'q' ? 'newq' : 'prev').click();   // Q = New Q, P = ◀ Prev
+    if (e.metaKey || e.ctrlKey || e.altKey || e.target?.isContentEditable || /INPUT|TEXTAREA/.test(e.target?.tagName)) return;
+    const k = e.key || '';
+    if (k === 'ArrowLeft') { e.preventDefault(); goBack(back + 1); return; }
+    if (k === 'ArrowRight') { e.preventDefault(); goBack(back - 1); return; }
+    if (e.repeat || !/^[qp]$/i.test(k)) return;
+    e.preventDefault(); $(k.toLowerCase() === 'q' ? 'newq' : 'prev').click();
   });
   $('clear').onclick = () => { conv++; history = []; save(); clearText(); say('New session'); };
 
