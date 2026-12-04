@@ -164,6 +164,14 @@ export default {
     if (corps.nouvelle === true) echange[echange.length - 1] = { role: 'user', content:
       '[New question from the other speaker: answer it, never reply OK. If some words are just the user reading a previous answer aloud, ignore them.]\n' + dernier.content };
 
+    // ◀ Prev : une ancienne réponse est à l'écran, l'utilisateur la relit sans doute à voix haute
+    if (!corps.nouvelle && typeof corps.affiche === 'string' && corps.affiche.trim()) {
+      const d = echange[echange.length - 1];
+      echange[echange.length - 1] = { role: 'user', content:
+        '[The user has this earlier answer of yours on screen and is probably reading it aloud: "' + corps.affiche.trim().slice(0, 1500) +
+        '". If the message below is that answer read back, even partly or with changed words, reply exactly OK.]\n' + d.content };
+    }
+
     try {
       // la personne est fixe (personne.txt) : chaque phrase entendue est une question à laquelle on répond
       if (env.ANTHROPIC_API_KEY) return await claude(env, echange);

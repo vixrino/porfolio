@@ -138,7 +138,17 @@
   function isEcho(q) {
     const refs = history.filter((m) => m.role === 'assistant' && !/^OK\.?$/i.test(m.content)).slice(-2).map((m) => m.content);
     if (answering) refs.push(answer);
-    if (back) { const o = olds(); if (o[o.length - back]) refs.push(o[o.length - back]); }   // je relis l'ancienne réponse affichée
+    const shown = back ? olds()[olds().length - back] : '';
+    if (shown) {   // ◀ Prev : je relis l'ancienne réponse affichée — seuils plus larges, c'est ce que j'ai sous les yeux
+      const a = words(shown), h = words(q);
+      if (h.length >= 3) {
+        const uni = new Set(a), bi = new Set(a.slice(1).map((w, i) => a[i] + ' ' + w));
+        const u = h.filter((w) => uni.has(w)).length / h.length;
+        const b = h.slice(1).filter((w, i) => bi.has(h[i] + ' ' + w)).length / (h.length - 1);
+        if ((b >= 0.2 || u >= 0.6) && !(h.length <= 12 && asksLikeQuestion(h) && b < 0.5)) return true;
+      }
+      refs.push(shown);
+    }
     const a = words(refs.join(' '));
     const h = words(q);
     if (h.length < 3) return !h.some((w) => QWORDS.has(w));   // « so yeah », « um okay » : bruit
@@ -554,7 +564,7 @@
     try {
       const r = await fetch(RELAIS, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messages: msgs, nouvelle: force }), signal: R.ctrl.signal,
+        body: JSON.stringify({ messages: msgs, nouvelle: force, affiche: back ? (olds()[olds().length - back] || '').slice(0, 1500) : '' }), signal: R.ctrl.signal,
       });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.erreur || 'HTTP ' + r.status); }
       const reader = r.body.getReader(), dec = new TextDecoder();
