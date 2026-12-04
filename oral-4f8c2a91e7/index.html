@@ -229,7 +229,7 @@
   let queue = Promise.resolve();   // les phrases sont traitées dans l'ordre
   // réponse préparée en avance : dès SPEC_MS de silence, on transcrit et on lance Claude en caché ;
   // elle s'affiche dès que le silence atteint AUTO_MS, et elle est jetée si la parole reprend avant
-  const SPEC_MS = 600;
+  const SPEC_MS = 600, SPEC_MAX_MS = 10000;   // au-delà de 10 s de parole c'est une lecture : pas de transcription en double
   let spec = null;   // { text: Promise<texte>, R, echo, cancel }
   function cancelSpec() {
     if (!spec) return;
@@ -245,6 +245,12 @@
       if (isEcho(q)) S.echo = true; else ask(q, S);
       return q;
     });
+  }
+  // erreur de transcription : le vrai message (quota du jour épuisé…) plutôt qu'un simple « Network »
+  function netErr(e) {
+    const m = String(e?.message || '');
+    if (/quota/i.test(m)) say('Mic quota used up until 1 am', true);   // la réponse affichée reste à l'écran
+    else say('Network…', true);
   }
   function release(S, q, t0) {
     if (!q) return;
@@ -297,7 +303,7 @@
     segMs += ms;
     quietMs = rms > thr * 0.7 ? 0 : quietMs + ms;
     if (!quietMs) cancelSpec();   // la parole reprend : la réponse préparée ne vaut plus
-    else if (!rep && !spec && quietMs >= SPEC_MS && quietMs < endMs()) startSpec();
+    else if (!rep && !spec && quietMs >= SPEC_MS && quietMs < endMs() && segMs <= SPEC_MAX_MS) startSpec();
     if (quietMs >= endMs() || segMs >= MAX_SEG_MS) finishSegment();
     else if (rep && !interimBusy && Date.now() - lastInterim >= INTERIM_MS) interim();
   }
@@ -306,8 +312,8 @@
     const audio = seg, rate = ac.sampleRate, t0 = segT0;
     inSpeech = false; seg = []; loudMs = 0; segId++;   // un interim en vol pour ce segment sera ignoré
     const S = spec; spec = null;
-    if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0), () => say('Network…', true));   // déjà prête
-    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), () => say('Network…', true));
+    if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0), (e) => netErr(e));   // déjà prête
+    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), (e) => netErr(e));
   }
 
   function interim() {
