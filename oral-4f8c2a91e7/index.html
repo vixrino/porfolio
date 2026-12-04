@@ -220,6 +220,30 @@
   let noise = 0.004, inSpeech = false, loudMs = 0, quietMs = 0, segMs = 0;
   let pre = [], seg = [], segId = 0, interimBusy = false, lastInterim = 0, segT0 = 0;   // segT0 = début de la parole
   let queue = Promise.resolve();   // les phrases sont traitées dans l'ordre
+  // réponse préparée en avance : dès SPEC_MS de silence, on transcrit et on lance Claude en caché ;
+  // elle s'affiche dès que le silence atteint AUTO_MS, et elle est jetée si la parole reprend avant
+  const SPEC_MS = 600;
+  let spec = null;   // { text: Promise<texte>, R, echo, cancel }
+  function cancelSpec() {
+    if (!spec) return;
+    spec.cancel = true;
+    if (spec.R) { spec.R.dropped = spec.R.cancel = true; try { spec.R.ctrl.abort(); } catch {} }
+    spec = null;
+  }
+  function startSpec() {
+    const S = { cancel: false, R: null, echo: false };
+    spec = S;
+    S.text = transcribe(seg.slice(), ac.sampleRate).then((q) => {
+      if (S.cancel || !q) return q;
+      if (isEcho(q)) S.echo = true; else ask(q, S);
+      return q;
+    });
+  }
+  function release(S, q, t0) {
+    if (!q) return;
+    if (S.echo) { say('You ✓'); return; }
+    if (S.R && !S.R.cancel) S.R.release(); else onHeard(q, t0);
+  }
 
   async function startCapture() {
     // iOS n'autorise l'audio que pendant le toucher : on le crée AVANT d'attendre la permission du micro
@@ -238,7 +262,7 @@
   }
 
   function stopCapture(flush) {
-    if (flush && inSpeech) finishSegment();
+    if (flush && inSpeech) finishSegment(); else cancelSpec();
     inSpeech = false; seg = []; pre = [];
     try { proc && (proc.onaudioprocess = null, proc.disconnect()); } catch {}
     try { src?.disconnect(); } catch {}
@@ -265,6 +289,8 @@
     seg.push(x);
     segMs += ms;
     quietMs = rms > thr * 0.7 ? 0 : quietMs + ms;
+    if (!quietMs) cancelSpec();   // la parole reprend : la réponse préparée ne vaut plus
+    else if (!rep && !spec && quietMs >= SPEC_MS && quietMs < endMs()) startSpec();
     if (quietMs >= endMs() || segMs >= MAX_SEG_MS) finishSegment();
     else if (rep && !interimBusy && Date.now() - lastInterim >= INTERIM_MS) interim();
   }
@@ -272,7 +298,9 @@
   function finishSegment() {
     const audio = seg, rate = ac.sampleRate, t0 = segT0;
     inSpeech = false; seg = []; loudMs = 0; segId++;   // un interim en vol pour ce segment sera ignoré
-    queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), () => say('Network…', true));
+    const S = spec; spec = null;
+    if (S) queue = queue.then(() => S.text).then((t) => release(S, t, t0), () => say('Network…', true));   // déjà prête
+    else queue = queue.then(() => transcribe(audio, rate)).then((t) => onHeard(t, t0), () => say('Network…', true));
   }
 
   function interim() {
@@ -344,6 +372,7 @@
 
   function clearText() {
     curPx = 999;
+    cancelSpec();
     for (const R of reqs) { R.dropped = true; try { R.ctrl.abort(); } catch {} }
     reqs.clear(); active = null; answer = ''; answering = false; target = ''; liveNew = '';
     segId++;   // les transcriptions en cours sont ignorées
@@ -390,7 +419,7 @@
   //  - moi qui relis ma réponse : Claude répond « OK », on l'ignore et la réponse en cours continue
   const isOK = (t) => /^\s*OK\.?\s*$/i.test(t);
   const maybeOK = (t) => /^\s*O?K?\.?\s*$/i.test(t);   // début de flux encore ambigu
-  const live = () => [...reqs].some((R) => !R.done);
+  const live = () => [...reqs].some((R) => !R.done && !R.hold && !R.cancel);
 
   function commit(R) {   // range la paire question/réponse dans l'échange, dans l'ordre d'arrivée
     if (!R.shown || R.committed || R.dropped || R.conv !== conv || !R.got.trim() || isOK(R.got)) return;   // jamais affichée : rien à garder
@@ -412,10 +441,11 @@
     active = R; R.shown = true; curPx = 999; box.scrollTop = 0;   // nouvelle réponse : on repart du haut
   }
 
-  async function ask(q) {
+  async function ask(q, S) {   // S : réponse préparée en avance, gardée cachée jusqu'à R.release()
     if (!q) return;
-    const prev = active && !active.done ? active : [...reqs].filter((R) => !R.done).pop() || null;
-    const R = { conv, got: '', ctrl: new AbortController(), t: performance.now(), done: false };
+    const prev = active && !active.done ? active : [...reqs].filter((R) => !R.done && !R.hold).pop() || null;
+    const R = { conv, got: '', ctrl: new AbortController(), t: performance.now(), done: false, hold: !!S };
+    if (S) S.R = R;
     let msgs;
     if (prev && !prev.got.trim()) {   // la réponse n'a pas commencé : c'est la suite de la question
       R.u = { role: 'user', content: join(prev.u.content, q) }; R.replaces = prev;
@@ -428,8 +458,24 @@
       msgs = [...history, R.u];
     }
     reqs.add(R);
-    errMsg = ''; answering = true;
-    say('Answering…'); render();
+    const settle = (ok) => {   // fin de la requête (ou libération si elle a fini cachée)
+      commit(R);   // même partielle (coupée par une nouvelle réponse) : c'est ce qui était affiché
+      answering = live();
+      if (R.conv === conv && !status.classList.contains('err')) {
+        if (ok && isOK(R.got)) say(answering ? 'Answering…' : 'You ✓');   // je relisais : rien ne change
+        else if (!answering) say('Q' + history.filter((m) => m.role === 'assistant').length);
+      }
+      render();
+    };
+    const begin = () => { errMsg = ''; answering = true; say('Answering…'); render(); };
+    R.release = () => {
+      if (R.cancel || !R.hold) return;
+      R.hold = false; begin();
+      if (R.err && !active) { answer = '⚠ ' + R.err; say('Error', true); }
+      show();
+      if (R.done) settle(R.ok);
+    };
+    if (!R.hold) begin();
     const eat = (l) => {
       if (!l.startsWith('data: ')) return;
       const d = l.slice(6).trim();
@@ -437,6 +483,7 @@
       try { const j = JSON.parse(d); R.got += j.response ?? j.choices?.[0]?.delta?.content ?? ''; } catch {}
     };
     const show = () => {
+      if (R.hold || R.cancel) return;
       if (!maybeOK(R.got)) takeOver(R);
       if (active === R) { answer = R.got; render(); }
     };
@@ -462,16 +509,11 @@
       show();
       ok = true;
     } catch (e) {
-      if (e.name !== 'AbortError' && !active) { answer = '⚠ ' + (e.message || 'Network unavailable'); say('Error', true); }
+      if (e.name !== 'AbortError') R.err = e.message || 'Network unavailable';
+      if (R.err && !active && !R.hold && !R.cancel) { answer = '⚠ ' + R.err; say('Error', true); }
     } finally {
-      R.done = true; reqs.delete(R);
-      commit(R);   // même partielle (coupée par une nouvelle réponse) : c'est ce qui était affiché
-      answering = live();
-      if (R.conv === conv && !status.classList.contains('err')) {
-        if (ok && isOK(R.got)) say(answering ? 'Answering…' : 'You ✓');   // je relisais : rien ne change
-        else if (!answering) say('Q' + history.filter((m) => m.role === 'assistant').length);
-      }
-      render();
+      R.done = true; R.ok = ok; reqs.delete(R);
+      if (!R.hold && !R.cancel) settle(ok);   // cachée : réglée à la libération ; jetée : rien
     }
   }
 
